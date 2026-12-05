@@ -42,7 +42,7 @@ DEFAULT_INIT_RESULT = {
     },
     # "version" ist Pflicht (JetBrains-Client lehnt die Antwort sonst ab)
     "agentInfo": {"name": "@agentclientprotocol/claude-agent-acp", "title": "Claude Agent",
-                  "version": "0.107.1"},
+                  "version": "0.115.0"},
     "authMethods": [],
 }
 
@@ -121,7 +121,14 @@ class Backend:
                 f"Container für {root} läuft nicht -- vorher 'devcontainer up' (bzw. 'dvc up') "
                 f"in diesem Projekt ausführen.")
         self.proc = subprocess.Popen(
-            ["docker", "compose", "-f", compose, "exec", "-T", SERVICE, "claude-agent-acp"],
+            # ACP v1 erzwingen: claude-agent-acp (>= 0.115) routet Clients mit
+            # protocolVersion >= 2 auf ACP v2. Der Wrapper beantwortet "initialize" im
+            # Air-Ablauf aber selbst mit einer v1-Antwort (Cache/Default) und reicht danach die
+            # Original-Parameter weiter -> IDE und Agent würden verschiedene Versionen sprechen.
+            # ACP v2 ist laut SDK (2.12) noch "Preview" (inkompatible Änderungen möglich).
+            # Entfernen, sobald v2 stabil ist.
+            ["docker", "compose", "-f", compose, "exec", "-T",
+             "-e", "CLAUDE_AGENT_ACP_PROTOCOL=v1", SERVICE, "claude-agent-acp"],
             cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1,
         )
         self.write_lock = threading.Lock()
@@ -174,7 +181,9 @@ class Backend:
 
 def cache_file_for(client_params):
     """Die Antwort des Agenten hängt von den Client-Fähigkeiten ab -> pro Client merken."""
-    name = ((client_params or {}).get("clientInfo") or {}).get("name") or "unknown"
+    params = client_params or {}
+    # v1: clientInfo, v2: info
+    name = (params.get("clientInfo") or params.get("info") or {}).get("name") or "unknown"
     safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in name)
     return os.path.join(os.path.dirname(CACHE_FILE), f"initialize-{safe}.json")
 
@@ -200,6 +209,35 @@ def load_init_result(client_params):
     if isinstance(client_ver, int):
         result["protocolVersion"] = min(client_ver, result.get("protocolVersion", 1))
     return result
+
+
+SESSION_SETUP_METHODS = {"session/new", "session/load", "session/resume", "session/fork"}
+
+
+def keep_builtin_tools(msg):
+    """Die IDE (JetBrains) schickt in session/new u. U. _meta.disableBuiltInTools=true bzw.
+    _meta.claudeCode.options.tools=[] -- sie erwartet, die Tools selbst per MCP zu liefern
+    (use_idea_mcp). Ist das aus, hat Claude gar keine Tools und "spielt" Tool-Aufrufe nur
+    als Text. Daher hier entfernen, damit claude-agent-acp das claude_code-Preset nutzt."""
+    params = msg.get("params")
+    meta = params.get("_meta") if isinstance(params, dict) else None
+    if not isinstance(meta, dict):
+        return msg
+    meta = dict(meta)
+    removed = []
+    # Nur "alles aus" neutralisieren; eine bewusst eingeschränkte Tool-Liste bleibt erhalten.
+    if meta.get("disableBuiltInTools") is True:
+        removed.append(f"_meta.disableBuiltInTools={meta.pop('disableBuiltInTools')!r}")
+    cc = meta.get("claudeCode")
+    if (isinstance(cc, dict) and isinstance(cc.get("options"), dict)
+            and cc["options"].get("tools") == []):
+        opts = dict(cc["options"])
+        removed.append(f"_meta.claudeCode.options.tools={json.dumps(opts.pop('tools'))[:200]}")
+        meta["claudeCode"] = dict(cc, options=opts)
+    if not removed:
+        return msg
+    log(f"{msg.get('method')}: entfernt {', '.join(removed)}")
+    return dict(msg, params=dict(params, _meta=meta))
 
 
 class Router:
@@ -292,6 +330,9 @@ class Router:
             elif req_id is not None:
                 send_error(req_id, f"Kein Projekt bekannt für '{method}' (noch keine Session gestartet).")
             return
+
+        if method in SESSION_SETUP_METHODS:
+            msg = keep_builtin_tools(msg)
 
         self.last = backend
         if req_id is not None:
