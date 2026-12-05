@@ -257,40 +257,70 @@ Statt pro Projekt einen eigenen Wrapper und eine eigene ACP-Konfiguration zu pfl
 es `acp-wrapper-generic.sh`: **einmal host-weit installiert, funktioniert er für jedes
 Projekt**, das diesem Devcontainer-Muster folgt.
 
-Der Trick: IntelliJ startet den ACP-Agent-Prozess bereits mit dem Projektverzeichnis als
-Working Directory. Der generische Wrapper liest die Projektwurzel deshalb direkt aus `pwd`
-— er muss den ACP-Datenstrom nicht selbst parsen, um das Projekt zu ermitteln. Danach
+Der Trick: Die IDE schickt beim Anlegen einer Session (`session/new`) das Projektverzeichnis
+als `cwd` mit. Der Wrapper (ein Python-3-Skript, trotz `.sh`-Endung) liest es dort aus. Auf das
+Working Directory kann er sich nicht verlassen, weil Air den Prozess unter
+`~/.cache/JetBrains/<IDE>/air/acp-process/…` startet. Im Einzelnen
 
-1. prüft er, dass `.devcontainer/docker-compose.yml` existiert und der Service `app` läuft,
-2. leitet den ACP-Datenstrom per `docker compose exec` an `claude-agent-acp` im Container weiter,
-3. übersetzt die Pfade in beide Richtungen: Host-Projektwurzel ↔ `/workspace`.
+1. beantwortet er `initialize` selbst, denn die IDE schickt `session/new` erst danach,
+2. sucht er ab `cwd` nach oben die Projektwurzel mit `.devcontainer/docker-compose.yml` und prüft, dass der Service `app` läuft,
+3. startet er per `docker compose exec` `claude-agent-acp` im Container, holt dort `initialize` nach und reicht ab dann den ACP-Datenstrom durch (bei mehreren Projekten je ein Agent pro Projekt, zugeordnet über die `sessionId`),
+4. übersetzt er die Pfade in beide Richtungen: Host-Projektwurzel ↔ `/workspace`.
+
+Fehlt der Devcontainer oder läuft er nicht, erscheint die Fehlermeldung direkt in der IDE.
+Für die Fehlersuche `ACP_WRAPPER_LOG=/tmp/acp-wrapper.log` setzen, z. B. über `"env"` im
+`acp.json`-Eintrag.
 
 Diese Pfadübersetzung ist nötig, weil die IDE Host-Pfade sendet, der Agent im Container aber
 unter `/workspace` arbeitet.
 
 ### Einmalige Einrichtung (host-weit)
 
-Den generischen Wrapper an einen festen Ort im `PATH` kopieren und ausführbar machen:
+Den generischen Wrapper an einen festen Ort im `PATH` kopieren und ausführbar machen
+(Voraussetzung auf dem Host: `python3`):
 
 ```bash
 cp /pfad/zu/bootstrap/acp-wrapper-generic.sh ~/.local/bin/acp-wrapper-generic.sh
 chmod +x ~/.local/bin/acp-wrapper-generic.sh
 ```
 
-IntelliJ IDEA unterstützt ACP nativ (AI Assistant). Den Agenten **einmal** eintragen — per
-UI unter **Settings → Tools → AI Assistant → Agents (ACP)** als *custom agent* mit dem
-absoluten Pfad zum Wrapper, oder direkt in `~/.jetbrains/acp.json`:
+IntelliJ IDEA bindet ACP-Agenten über **Air** ein (ab 2026.3 mitgeliefert, unter 2026.2 als
+Plugin „Air in IDEs" aus dem Marketplace). Den Agenten **einmal** in `~/.jetbrains/acp.json`
+eintragen — in der IDE über das Agent-Widget in der Hauptsymbolleiste → **Manage Agents** →
+**Edit acp.json** (unten links; legt die Datei an, falls sie fehlt). Vorlage: `acp.json` im
+`bootstrap`-Ordner. Sind dort schon andere Agenten eingetragen, den Eintrag ergänzen statt
+die Datei zu ersetzen:
 
 ```json
 {
   "agent_servers": {
     "Claude Code (Devcontainer)": {
       "command": "/home/DEIN_USER/.local/bin/acp-wrapper-generic.sh",
-      "args": []
+      "args": [],
+      "use_idea_mcp": false,
+      "use_custom_mcp": false
     }
   }
 }
 ```
+
+`use_idea_mcp`/`use_custom_mcp` müssen `false` bleiben: Sonst reicht Air dem Agenten die
+MCP-Server der IDE bzw. aus `~/.jetbrains/mcp/mcp.json` durch. Die laufen auf dem Host und
+sind aus dem Container (Firewall, `localhost`) nicht erreichbar.
+
+Danach `acp.json` speichern und **die IDE neu starten**. Eigene ACP-Agenten brauchen kein
+JetBrains-AI-Abo; die Authentifizierung übernimmt Claude Code im Container (Setup-Token).
+
+> **Hinweis zum früheren AI Assistant:** Bis IntelliJ 2026.2 lief die Anbindung über das
+> AI-Assistant-Plugin (*Settings → Tools → AI Assistant → Agents (ACP)*). Dessen Chat wird
+> durch Air abgelöst; `~/.jetbrains/acp.json` behält dabei Ort und Format, eine bestehende
+> Datei muss nur um die beiden `use_*_mcp`-Felder ergänzt werden. Solange beide installiert
+> sind, nutzen AI-Assistant-Chat und Air denselben Eintrag und denselben Wrapper.
+>
+> **Bekanntes Problem (IntelliJ 2026.3.1, AI Assistant 263.8311.190):** Der AI-Assistant-Chat
+> bleibt bei „Starting …" hängen, unabhängig vom Wrapper. Ursache ist ein Versionskonflikt
+> zwischen JetBrains-Plugins (`idea.log`: `NoSuchMethodError … CodexMonitorSkill.appliesTo`,
+> „Plugin to blame: JetBrains AI Assistant"). Bis JetBrains das behebt, Air verwenden.
 
 Das war's an Konfiguration. **Neue Projekte brauchen keine Anpassung an `acp.json` oder am
 Wrapper mehr.**
@@ -303,13 +333,17 @@ Nichts weiter zu konfigurieren. Es genügt, dass
   Service `app`) und
 - der Container läuft (`devcontainer up`).
 
-Dann in IntelliJ im jeweiligen Projekt einen neuen AI-Chat mit dem Agenten
-„Claude Code (Devcontainer)" öffnen. Der Wrapper erkennt das Projekt am Working Directory
+Dann in IntelliJ im jeweiligen Projekt über das Agent-Widget eine neue Air-Session mit dem
+Agenten „Claude Code (Devcontainer)" starten. Der Wrapper erkennt das Projekt am Working Directory
 und verbindet sich mit dem passenden Container.
 
 > **Hinweis:** Der Wrapper erwartet den Container-Service `app` und die Compose-Datei unter
 > `.devcontainer/docker-compose.yml` — beides ist beim Template der Fall. Wurde der Service
-> umbenannt, den Namen in `acp-wrapper-generic.sh` (Zeilen mit `app`) anpassen.
+> umbenannt, `SERVICE` oben in `acp-wrapper-generic.sh` anpassen.
+>
+> **Keine Worktree-Sessions:** Air kann Sessions in einem separaten Git-Worktree starten
+> (standardmäßig unter `~/.air/worktrees/`). Dort gibt es keinen laufenden Devcontainer — der
+> Wrapper bricht ab. Sessions daher immer direkt im Projekt starten.
 
 ## Schritt 7 — Neue Abhängigkeiten nachträglich hinzufügen
 

@@ -2,7 +2,9 @@
   "agent_servers": {
     "Claude Code (Devcontainer)": {
       "command": "/home/DEIN_USER/.local/bin/acp-wrapper-generic.sh",
-      "args": []
+      "args": [],
+      "use_idea_mcp": false,
+      "use_custom_mcp": false
     }
   }
 }
