@@ -265,14 +265,46 @@ Working Directory kann er sich nicht verlassen, weil Air den Prozess unter
 1. beantwortet er `initialize` selbst, denn die IDE schickt `session/new` erst danach,
 2. sucht er ab `cwd` nach oben die Projektwurzel mit `.devcontainer/docker-compose.yml` und prüft, dass der Service `app` läuft,
 3. startet er per `docker compose exec` `claude-agent-acp` im Container, holt dort `initialize` nach und reicht ab dann den ACP-Datenstrom durch (bei mehreren Projekten je ein Agent pro Projekt, zugeordnet über die `sessionId`),
-4. übersetzt er die Pfade in beide Richtungen: Host-Projektwurzel ↔ `/workspace`.
+4. übersetzt er die Pfade in beide Richtungen: Host-Projektwurzel ↔ `/workspace`,
+5. legt er den Agenten auf **ACP v1** fest (`CLAUDE_AGENT_ACP_PROTOCOL=v1`),
+6. entfernt er aus `session/new`/`load`/`resume`/`fork` ein „alle eingebauten Tools aus“ der IDE.
+
+Die Pfadübersetzung ist nötig, weil die IDE Host-Pfade sendet, der Agent im Container aber
+unter `/workspace` arbeitet. In Tool-Aufrufen zeigt die IDE deshalb Host-Pfade, ausgeführt wird
+im Container.
+
+Startet die IDE den Wrapper direkt im Projektverzeichnis (früherer AI-Assistant-Chat), startet
+er den Agenten sofort und reicht dessen echte `initialize`-Antwort durch. Im Air-Ablauf
+antwortet er mit der zuletzt pro Client gemerkten Antwort (`~/.cache/acp-wrapper-generic/
+initialize-<client>.json`) bzw. einem eingebauten Default.
 
 Fehlt der Devcontainer oder läuft er nicht, erscheint die Fehlermeldung direkt in der IDE.
-Für die Fehlersuche `ACP_WRAPPER_LOG=/tmp/acp-wrapper.log` setzen, z. B. über `"env"` im
-`acp.json`-Eintrag.
 
-Diese Pfadübersetzung ist nötig, weil die IDE Host-Pfade sendet, der Agent im Container aber
-unter `/workspace` arbeitet.
+**Warum ACP v1:** Ab `claude-agent-acp` 0.115 bekommt ein Client, der in `initialize`
+`protocolVersion >= 2` anfragt, ACP v2. Im Air-Ablauf hat der Wrapper `initialize` dann aber
+schon selbst mit v1 beantwortet, IDE und Agent sprächen verschiedene Versionen. ACP v2 ist laut
+SDK noch „Preview“ (inkompatible Änderungen möglich). v2-Clients werden sauber auf v1
+heruntergestuft, die Air-Erweiterungen in `_meta` bleiben erhalten. Festlegung entfernen, sobald
+v2 stabil ist.
+
+**Warum Tools freischalten:** JetBrains-IDEs schicken in `session/new` teils
+`_meta.disableBuiltInTools: true` oder `_meta.claudeCode.options.tools: []`, weil sie die Tools
+selbst per IDE-MCP liefern wollen. Das ist hier bewusst aus (`use_idea_mcp: false`, s. u.), Claude
+hätte dann gar keine Tools und „spielt“ Tool-Aufrufe nur als Text (`<invoke …>` im Chat). Der
+Wrapper entfernt nur dieses „alles aus“ und protokolliert es (`[acp-wrapper] session/new:
+entfernt …`). Eine bewusst eingeschränkte Tool-Liste (z. B. `["Read","Grep"]`) bleibt
+unangetastet.
+
+**Fehlersuche:** Debug-Log mit allen ACP-Nachrichten einschalten, entweder per
+`ACP_WRAPPER_LOG=/tmp/acp-wrapper.log` (z. B. über `"env"` im `acp.json`-Eintrag) oder ohne
+Konfigurationsänderung per Schalterdatei:
+
+```bash
+touch ~/.cache/acp-wrapper-generic/debug      # Log nach /tmp/acp-wrapper.log
+rm ~/.cache/acp-wrapper-generic/debug         # wieder aus
+```
+
+Das Log enthält u. a. die `proxy_key`-Werte der IDE-Proxys, nach der Fehlersuche löschen.
 
 ### Einmalige Einrichtung (host-weit)
 
@@ -306,7 +338,8 @@ die Datei zu ersetzen:
 
 `use_idea_mcp`/`use_custom_mcp` müssen `false` bleiben: Sonst reicht Air dem Agenten die
 MCP-Server der IDE bzw. aus `~/.jetbrains/mcp/mcp.json` durch. Die laufen auf dem Host und
-sind aus dem Container (Firewall, `localhost`) nicht erreichbar.
+sind aus dem Container (Firewall, `localhost`) nicht erreichbar. Claude arbeitet stattdessen
+mit seinen eingebauten Tools im Container (der Wrapper schaltet sie frei, s. o.).
 
 Danach `acp.json` speichern und **die IDE neu starten**. Eigene ACP-Agenten brauchen kein
 JetBrains-AI-Abo; die Authentifizierung übernimmt Claude Code im Container (Setup-Token).
@@ -334,8 +367,24 @@ Nichts weiter zu konfigurieren. Es genügt, dass
 - der Container läuft (`devcontainer up`).
 
 Dann in IntelliJ im jeweiligen Projekt über das Agent-Widget eine neue Air-Session mit dem
-Agenten „Claude Code (Devcontainer)" starten. Der Wrapper erkennt das Projekt am Working Directory
-und verbindet sich mit dem passenden Container.
+Agenten „Claude Code (Devcontainer)" starten. Der Wrapper erkennt das Projekt am `cwd` der
+Session und verbindet sich mit dem passenden Container.
+
+**Typische Meldungen im Chat:**
+
+- `MCP server "ide-tools" failed to start` — **erwartet.** Der IDE-MCP-Server läuft auf dem Host
+  und ist aus dem Container bewusst nicht erreichbar. Die eingebauten Tools von Claude Code
+  funktionieren trotzdem.
+- `error: Resource not found` beim Öffnen des Agent-Fensters — die IDE stellt den zuletzt
+  offenen Chat wieder her (`session/load`), dessen Transcript es im Container nicht gibt (z. B.
+  nach Neuaufsetzen des Volumes). Einfach einen neuen Chat starten.
+
+**Nach einem Update von `claude-agent-acp`** (Dockerfile-ARG, Container neu gebaut) einmal die
+gemerkten `initialize`-Antworten löschen, damit Air die Fähigkeiten der neuen Version sieht:
+
+```bash
+rm -f ~/.cache/acp-wrapper-generic/initialize-*.json
+```
 
 > **Hinweis:** Der Wrapper erwartet den Container-Service `app` und die Compose-Datei unter
 > `.devcontainer/docker-compose.yml` — beides ist beim Template der Fall. Wurde der Service
