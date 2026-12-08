@@ -353,7 +353,8 @@ JetBrains-AI-Abo; die Authentifizierung übernimmt Claude Code im Container (Set
 > **Bekanntes Problem (IntelliJ 2026.3.1, AI Assistant 263.8311.190):** Der AI-Assistant-Chat
 > bleibt bei „Starting …" hängen, unabhängig vom Wrapper. Ursache ist ein Versionskonflikt
 > zwischen JetBrains-Plugins (`idea.log`: `NoSuchMethodError … CodexMonitorSkill.appliesTo`,
-> „Plugin to blame: JetBrains AI Assistant"). Bis JetBrains das behebt, Air verwenden.
+> „Plugin to blame: JetBrains AI Assistant"). Bis JetBrains das behebt, Air verwenden. Unter
+> IntelliJ 2026.3.0 funktionieren AI-Assistant-Chat und Air mit dem Wrapper.
 
 Das war's an Konfiguration. **Neue Projekte brauchen keine Anpassung an `acp.json` oder am
 Wrapper mehr.**
