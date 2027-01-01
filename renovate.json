@@ -1,0 +1,48 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    "customManagers:dockerfileVersions"
+  ],
+  "timezone": "Europe/Berlin",
+  "packageRules": [
+    {
+      "description": "Claude Code und ACP-Agent gemeinsam, einmal pro Woche, nur abgehangene Releases",
+      "matchDatasources": [
+        "npm"
+      ],
+      "matchPackageNames": [
+        "@anthropic-ai/claude-code",
+        "@agentclientprotocol/claude-agent-acp"
+      ],
+      "groupName": "Claude toolchain",
+      "schedule": [
+        "before 9am on monday"
+      ],
+      "minimumReleaseAge": "3 days",
+      "automerge": false
+    },
+    {
+      "description": "Ubuntu-Basisimage nur auf LTS-Releases (gerades Jahr, .04) heben",
+      "matchDatasources": [
+        "docker"
+      ],
+      "matchPackageNames": [
+        "ubuntu"
+      ],
+      "allowedVersions": "/^[0-9]+[02468]\\.04$/",
+      "automerge": false
+    },
+    {
+      "description": "Node (NODE_VERSION, nur Major für setup_XX.x) nur auf LTS-Linien heben (gerade Majors)",
+      "matchDatasources": [
+        "node-version"
+      ],
+      "matchPackageNames": [
+        "node"
+      ],
+      "allowedVersions": "/^[0-9]*[02468]$/",
+      "automerge": false
+    }
+  ]
+}

@@ -58,3 +58,5 @@ wie in `SETUP.md` (Abschnitt „Voraussetzungen") zu setzen und mit `dvc re` neu
 Node, Claude Code und Claude Agent ACP sind in `.devcontainer/Dockerfile` über `ARG`s gepinnt
 (`NODE_VERSION`, `CLAUDE_CODE_VERSION`, `CLAUDE_AGENT_ACP_VERSION`). Updates dort anheben
 (oder per `--build-arg`), nicht die `RUN`-Zeile anfassen.
+Claude Code, ACP und Node (nur LTS) sowie das Ubuntu-Basisimage (nur LTS) hält Renovate aktuell (`renovate.json`, Preset `customManagers:dockerfileVersions`):
+die `# renovate: …`-Kommentare direkt über den `ARG`s nicht entfernen.
