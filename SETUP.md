@@ -280,6 +280,11 @@ initialize-<client>.json`) bzw. einem eingebauten Default.
 
 Fehlt der Devcontainer oder läuft er nicht, erscheint die Fehlermeldung direkt in der IDE.
 
+**Container neu gebaut (`dvc re`), Chat noch offen:** Einfach weiterschreiben, sobald der Container
+wieder läuft. Der neue Agent kennt den Chat zunächst nicht, deshalb lädt ihn der Wrapper vor der
+nächsten Nachricht per `session/resume` nach und setzt Modus, Modell usw. wieder. Eine beim Neubau
+laufende Antwort bricht ab. Chats ohne bisherige Nachricht sind nicht wiederherstellbar.
+
 **Warum ACP v1:** Ab `claude-agent-acp` 0.115 bekommt ein Client, der in `initialize`
 `protocolVersion >= 2` anfragt, ACP v2. Im Air-Ablauf hat der Wrapper `initialize` dann aber
 schon selbst mit v1 beantwortet, IDE und Agent sprächen verschiedene Versionen. ACP v2 ist laut

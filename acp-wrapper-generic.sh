@@ -16,6 +16,9 @@
 #      dort "initialize" nachgeholt. Danach wird durchgereicht.
 #   3. Pro Projekt ein Agent-Prozess; Requests werden über die sessionId zugeordnet.
 #      Pfade werden wie bisher zwischen Host-Projekt und /workspace umgeschrieben.
+#   4. Endet der Agent (z. B. Container-Neubau mit "dvc re"), kennt der nächste Agent die
+#      offenen Chats nicht ("Resource not found"). Der Wrapper merkt sich deshalb ihre
+#      Setup-Parameter und lädt einen Chat bei der nächsten Nachricht per session/resume nach.
 #
 # Debug-Log: ACP_WRAPPER_LOG=/tmp/acp-wrapper.log in der Umgebung setzen.
 
@@ -108,6 +111,12 @@ def rewrite(obj, src, dst):
     return obj
 
 
+class AgentError(RuntimeError):
+    def __init__(self, error):
+        self.code = error.get("code")
+        super().__init__(error.get("message") or str(error))
+
+
 class Backend:
     def __init__(self, root, init_params):
         self.root = root
@@ -132,6 +141,10 @@ class Backend:
             cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1,
         )
         self.write_lock = threading.Lock()
+        self.dead = False
+        self.calls = {}  # id eigener Requests -> [Event, Antwort]
+        self.call_lock = threading.Lock()
+        self.next_call = 0
         self.init_result = None
         # initialize nachholen und Antwort synchron abwarten
         self.write({"jsonrpc": "2.0", "id": "__wrapper_init__", "method": "initialize",
@@ -151,6 +164,33 @@ class Backend:
             send_client(msg)  # z. B. frühe Notifications
         threading.Thread(target=self.reader, daemon=True).start()
         log(f"Agent gestartet für {root}")
+
+    def alive(self):
+        return not self.dead and self.proc.poll() is None
+
+    def call(self, method, params, timeout=90):
+        """Eigener Request des Wrappers an den Agenten; die IDE sieht die Antwort nicht.
+        Nicht aus dem Reader-Thread aufrufen."""
+        entry = [threading.Event(), None]
+        with self.call_lock:
+            self.next_call += 1
+            call_id = f"__wrapper_{self.next_call}__"
+            self.calls[call_id] = entry
+        try:
+            if not self.alive():
+                raise RuntimeError(f"Agent für {self.root} wurde beendet.")
+            self.write({"jsonrpc": "2.0", "id": call_id, "method": method, "params": params})
+            if not entry[0].wait(timeout):
+                raise RuntimeError(f"{method}: keine Antwort vom Agenten nach {timeout}s.")
+        finally:
+            with self.call_lock:
+                self.calls.pop(call_id, None)
+        msg = entry[1]
+        if msg is None:
+            raise RuntimeError(f"Agent für {self.root} wurde beendet.")
+        if "error" in msg:
+            raise AgentError(msg["error"])
+        return msg.get("result")
 
     def write(self, obj):
         obj = rewrite(obj, self.root, CONTAINER_WORKSPACE)
@@ -173,8 +213,23 @@ class Backend:
     def reader(self):
         for line in self.proc.stdout:
             msg = self.from_agent(line)
-            if msg is not None:
-                router.from_backend(self, msg)
+            if msg is None:
+                continue
+            if "method" not in msg:
+                with self.call_lock:
+                    entry = self.calls.get(msg.get("id"))
+                if entry is not None:
+                    entry[1] = msg
+                    entry[0].set()
+                    continue
+                if str(msg.get("id")).startswith("__wrapper_"):
+                    continue  # verspätete Antwort nach Timeout
+            router.from_backend(self, msg)
+        self.dead = True
+        with self.call_lock:
+            waiting = list(self.calls.values())
+        for entry in waiting:
+            entry[0].set()
         log(f"Agent für {self.root} beendet.")
         router.backend_died(self)
 
@@ -240,24 +295,145 @@ def keep_builtin_tools(msg):
     return dict(msg, params=dict(params, _meta=meta))
 
 
+def resume_params(sid, params):
+    """Parameter für session/resume aus denen von session/new, load, resume oder fork."""
+    keep = ("cwd", "mcpServers", "additionalDirectories", "systemPrompt", "_meta")
+    result = {k: params[k] for k in keep if k in params}
+    result["sessionId"] = sid
+    result.setdefault("mcpServers", [])
+    # Verweise auf eine andere Session gelten nur für das ursprüngliche Anlegen.
+    meta = result.get("_meta")
+    cc = meta.get("claudeCode") if isinstance(meta, dict) else None
+    if isinstance(cc, dict) and isinstance(cc.get("options"), dict):
+        opts = {k: v for k, v in cc["options"].items()
+                if k not in ("resume", "sessionId", "forkSession", "continue", "resumeSessionAt")}
+        result["_meta"] = dict(meta, claudeCode=dict(cc, options=opts))
+    return result
+
+
+class Chat:
+    """Was nötig ist, um eine Session in einem neuen Agenten wieder zu laden."""
+
+    def __init__(self, backend, params):
+        self.root = backend.root
+        self.backend = backend  # Agent, in dem die Session geladen ist
+        self.params = params    # für session/resume
+        self.settings = {}      # Schlüssel -> (method, params), in Setz-Reihenfolge
+
+    def remember_setting(self, method, params):
+        if method == "session/set_mode":
+            key = "mode"
+        elif method == "session/set_model":
+            key = "model"
+        elif method == "session/set_config_option":
+            key = params.get("configId")
+        else:
+            return
+        self.settings.pop(key, None)
+        self.settings[key] = (method, params)
+
+    def sync_options(self, options):
+        """Der Agent kann gesetzte Optionen selbst ändern (z. B. Effort bei Modellwechsel)."""
+        for opt in options if isinstance(options, list) else []:
+            if not isinstance(opt, dict) or "currentValue" not in opt:
+                continue
+            method, params = self.settings.get(opt.get("id"), (None, None))
+            if method == "session/set_config_option":
+                self.settings[opt["id"]] = (method, dict(params, value=opt["currentValue"]))
+
+
 class Router:
     def __init__(self):
+        self.chats = {}             # sessionId -> Chat
+        self.reviving = {}          # sessionId -> zurückgestellte Client-Nachrichten
+        self.start_lock = threading.Lock()
         self.init_params = None
         self.backends = {}          # root -> Backend
         self.sessions = {}          # sessionId -> Backend
-        self.pending = {}           # client request id -> Backend (für sessionId aus Antwort)
+        self.pending = {}           # client request id -> (Backend, Request)
         self.agent_reqs = {}        # wrapper-id -> (Backend, original id)
         self.next_id = 0
         self.last = None
 
     def backend_for_root(self, root):
-        with state_lock:
-            b = self.backends.get(root)
-        if b is None or b.proc.poll() is not None:
-            b = Backend(root, self.init_params)
+        with self.start_lock:  # nie zwei Agenten für dasselbe Projekt starten
             with state_lock:
-                self.backends[root] = b
-        return b
+                b = self.backends.get(root)
+            if b is None or not b.alive():
+                b = Backend(root, self.init_params)
+                with state_lock:
+                    self.backends[root] = b
+            return b
+
+    def handle_lost_chat(self, sid, msg):
+        """True, wenn die Session in keinem laufenden Agenten geladen ist und die Nachricht
+        deshalb hier behandelt wurde (zurückgestellt, bis die Session wieder geladen ist)."""
+        method = msg.get("method")
+        with state_lock:
+            if sid in self.reviving:
+                self.reviving[sid].append(msg)
+                return True
+            chat = self.chats.get(sid)
+            if chat is None or chat.backend.alive() or method == "session/delete":
+                return False
+            if method == "session/close":
+                del self.chats[sid]
+            elif method != "session/cancel":
+                self.reviving[sid] = [msg]
+        if method == "session/close":
+            if msg.get("id") is not None:
+                send_client({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
+        elif method != "session/cancel":  # cancel: es läuft nichts mehr
+            # Eigener Thread: Der Agent kann beim Laden Requests an die IDE stellen, deren
+            # Antworten die Hauptschleife weiter annehmen muss.
+            threading.Thread(target=self.revive, args=(sid, chat), daemon=True).start()
+        return True
+
+    def revive(self, sid, chat):
+        try:
+            backend = self.backend_for_root(chat.root)
+            backend.call("session/resume", chat.params)
+            for method, params in list(chat.settings.values()):
+                try:
+                    backend.call(method, params)
+                except AgentError as e:
+                    log(f"{method} nach Wiederherstellung abgelehnt: {e}")
+        except Exception as e:  # noqa: BLE001
+            log(f"Session {sid} nicht wiederhergestellt: {e}")
+            text = str(e)
+            if isinstance(e, AgentError):
+                text = ("Der Agent wurde neu gestartet und dieser Chat konnte nicht wieder geladen "
+                        f"werden ({e}). Bitte einen neuen Chat öffnen.")
+            with state_lock:
+                waiting = self.reviving.pop(sid)
+            for msg in waiting:
+                send_error(msg.get("id"), text)
+            return
+        log(f"Session {sid} nach Agent-Neustart wiederhergestellt")
+        with state_lock:
+            chat.backend = backend
+            self.sessions[sid] = backend
+        while True:
+            with state_lock:
+                if not self.reviving[sid]:
+                    del self.reviving[sid]
+                    return
+                msg = self.reviving[sid].pop(0)
+            self.forward(backend, msg)
+
+    def forward(self, backend, msg):
+        req_id = msg.get("id")
+        self.last = backend
+        if req_id is not None:
+            with state_lock:
+                self.pending[req_id] = (backend, msg)
+        try:
+            backend.write(msg)
+        except (OSError, ValueError):
+            with state_lock:
+                open_request = self.pending.pop(req_id, None) is not None
+            if open_request:  # sonst hat backend_died schon geantwortet
+                send_error(req_id, f"Agent für {backend.root} nicht mehr erreichbar.")
 
     def from_client(self, msg):
         method = msg.get("method")
@@ -269,8 +445,10 @@ class Router:
                 target = self.agent_reqs.pop(req_id, None)
             if target:
                 backend, orig_id = target
-                msg = dict(msg, id=orig_id)
-                backend.write(msg)
+                try:
+                    backend.write(dict(msg, id=orig_id))
+                except (OSError, ValueError):
+                    log(f"Antwort verworfen, Agent für {backend.root} ist beendet.")
             return
 
         if method == "initialize":
@@ -294,8 +472,12 @@ class Router:
         backend = None
         sid = params.get("sessionId")
         if sid is not None:
+            if method not in SESSION_SETUP_METHODS and self.handle_lost_chat(sid, msg):
+                return
             with state_lock:
                 backend = self.sessions.get(sid)
+            if backend is not None and not backend.alive():
+                backend = None
         if backend is None and isinstance(params.get("cwd"), str):
             root = find_project_root(params["cwd"])
             if root is None:
@@ -334,14 +516,7 @@ class Router:
         if method in SESSION_SETUP_METHODS:
             msg = keep_builtin_tools(msg)
 
-        self.last = backend
-        if req_id is not None:
-            with state_lock:
-                self.pending[req_id] = backend
-        try:
-            backend.write(msg)
-        except (BrokenPipeError, OSError):
-            send_error(req_id, f"Agent für {backend.root} nicht mehr erreichbar.")
+        self.forward(backend, msg)
 
     def from_backend(self, backend, msg):
         if "method" in msg and "id" in msg:  # Request vom Agenten -> ID eindeutig machen
@@ -352,19 +527,57 @@ class Router:
             msg = dict(msg, id=wid)
         elif "method" not in msg and "id" in msg:  # Antwort auf Client-Request
             with state_lock:
-                self.pending.pop(msg["id"], None)
+                _, request = self.pending.pop(msg["id"], (None, None))
                 result = msg.get("result")
                 if isinstance(result, dict) and isinstance(result.get("sessionId"), str):
                     self.sessions[result["sessionId"]] = backend
+                if request is not None and "error" not in msg:
+                    self.track_response(backend, request, result)
+        elif msg.get("method") == "session/update":
+            with state_lock:
+                self.track_update(msg.get("params"))
         send_client(msg)
+
+    def track_response(self, backend, request, result):
+        """Merkt sich nach erfolgreichen Requests, was revive() braucht (unter state_lock)."""
+        method = request.get("method")
+        params = request.get("params") if isinstance(request.get("params"), dict) else {}
+        result = result if isinstance(result, dict) else {}
+        sid = params.get("sessionId")
+        if method in SESSION_SETUP_METHODS:
+            if method in ("session/new", "session/fork"):
+                sid = result.get("sessionId")
+            if isinstance(sid, str):
+                chat = Chat(backend, resume_params(sid, params))
+                if sid in self.chats:
+                    chat.settings = self.chats[sid].settings
+                self.chats[sid] = chat
+        elif method in ("session/close", "session/delete"):
+            self.chats.pop(sid, None)
+        elif sid in self.chats:
+            self.chats[sid].remember_setting(method, params)
+            self.chats[sid].sync_options(result.get("configOptions"))
+
+    def track_update(self, params):
+        params = params if isinstance(params, dict) else {}
+        sid, update = params.get("sessionId"), params.get("update")
+        chat = self.chats.get(sid)
+        if chat is None or not isinstance(update, dict) or sid in self.reviving:
+            return
+        if update.get("sessionUpdate") == "current_mode_update":
+            chat.remember_setting("session/set_mode",
+                                  {"sessionId": sid, "modeId": update.get("currentModeId")})
+        elif update.get("sessionUpdate") == "config_option_update":
+            chat.sync_options(update.get("configOptions"))
 
     def backend_died(self, backend):
         with state_lock:
-            dead = [rid for rid, b in self.pending.items() if b is backend]
+            dead = [rid for rid, (b, _) in self.pending.items() if b is backend]
             for rid in dead:
                 self.pending.pop(rid, None)
             self.backends = {r: b for r, b in self.backends.items() if b is not backend}
             self.sessions = {s: b for s, b in self.sessions.items() if b is not backend}
+            self.agent_reqs = {w: t for w, t in self.agent_reqs.items() if t[0] is not backend}
             if self.last is backend:
                 self.last = None
         for rid in dead:
