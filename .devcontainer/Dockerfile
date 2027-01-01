@@ -3,9 +3,9 @@ FROM ubuntu:26.04
 # renovate: datasource=node-version depName=node versioning=node
 ARG NODE_VERSION=24
 # renovate: datasource=npm depName=@anthropic-ai/claude-code
-ARG CLAUDE_CODE_VERSION=2.1.337
+ARG CLAUDE_CODE_VERSION=2.1.358
 # renovate: datasource=npm depName=@agentclientprotocol/claude-agent-acp
-ARG CLAUDE_AGENT_ACP_VERSION=0.115.0
+ARG CLAUDE_AGENT_ACP_VERSION=0.120.1
 ARG USER_UID=1000
 ARG USER_GID=1000
 ENV DEBIAN_FRONTEND=noninteractive
