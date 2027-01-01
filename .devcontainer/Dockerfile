@@ -1,4 +1,4 @@
-FROM ubuntu:24.04
+FROM ubuntu:26.04
 
 # renovate: datasource=node-version depName=node versioning=node
 ARG NODE_VERSION=24
