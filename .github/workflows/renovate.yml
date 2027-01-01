@@ -1,0 +1,36 @@
+name: Renovate
+
+on:
+  schedule:
+    # Täglich 05:17 UTC (06:17 MEZ / 07:17 MESZ). Liegt im Zeitfenster
+    # "before 9am on monday" der Claude-Gruppe; die übrigen Tage halten
+    # Dashboard und offene PRs aktuell (Rebase, Häkchen im Dashboard).
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+    inputs:
+      logLevel:
+        description: Renovate-Loglevel
+        type: choice
+        options: [info, debug]
+        default: info
+
+# Renovate arbeitet mit RENOVATE_TOKEN, nicht mit GITHUB_TOKEN.
+permissions:
+  contents: read
+
+concurrency:
+  group: renovate
+  cancel-in-progress: false
+
+jobs:
+  renovate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Renovate
+        uses: renovatebot/github-action@v48.0.4
+        with:
+          token: ${{ secrets.RENOVATE_TOKEN }}
+        env:
+          RENOVATE_REPOSITORIES: ${{ github.repository }}
+          LOG_LEVEL: ${{ inputs.logLevel || 'info' }}

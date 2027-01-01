@@ -116,3 +116,18 @@ Die Firewall blockiert Paket-Registries zur Laufzeit. Vom Host aus `./add-depend
 ausführen — es öffnet die Firewall kurzzeitig und schließt sie danach wieder. Das Skript
 läuft ausschließlich auf dem Host, damit ein Agent im Container das Öffnen nicht selbst
 auslösen kann.
+
+## Toolchain aktuell halten (Renovate)
+
+Renovate läuft selbst gehostet als GitHub Action (`.github/workflows/renovate.yml`, täglich
+und manuell über *Actions → Renovate → Run workflow*). Es öffnet PRs für Claude Code und
+Claude Agent ACP (gebündelt, montags), Node und das Ubuntu-Basisimage (jeweils nur LTS) sowie
+die Action selbst. Regeln: `renovate.json`. Kein Automerge — vor dem Merge neu bauen und die
+IDE-Anbindung testen.
+
+Einmalig einrichten: einen **fine-grained Personal Access Token** nur für dieses Repo anlegen
+(GitHub → *Settings → Developer settings → Fine-grained tokens*) mit Lese-/Schreibrechten auf
+*Contents*, *Pull requests*, *Issues*, *Workflows* und *Commit statuses* sowie Leserechten auf
+*Dependabot alerts*. Ihn im Repo als Actions-Secret `RENOVATE_TOKEN` hinterlegen
+(*Settings → Secrets and variables → Actions*). Für das Dependency-Dashboard müssen Issues im
+Repo aktiviert sein.
