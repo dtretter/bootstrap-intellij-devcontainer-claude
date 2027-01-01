@@ -9,7 +9,9 @@ Nur diese Hosts sind erreichbar:
 - `claude.ai` — OAuth-Login
 - `platform.claude.com` — OAuth Token-Austausch/-Refresh/-Revoke (ersetzt `console.anthropic.com`)
 - `console.anthropic.com` — Legacy-OAuth-Fallback
-- `github.com`, `codeload.github.com`
+- `github.com`, `codeload.github.com` — zusätzlich GitHubs veröffentlichte IP-Bereiche für Web und Git
+  (Ports 22/443), beim Containerstart von `api.github.com/meta` geladen. Darüber sind auch weitere
+  GitHub-Dienste wie `api.github.com` erreichbar, solange ihre IP in diesen Bereichen liegt
 - DNS (Port 53)
 
 > **Hinweis OAuth:** Der Token-Refresh läuft über `platform.claude.com`. Fehlt der Host, schlägt der Refresh fehl, das Token läuft ab und Claude erzwingt einen Neu-Login — Symptom „muss sich ständig neu einloggen". Die Credentials selbst persistieren im Named Volume `claude-config` (siehe `docker-compose.yml`), überleben also Rebuilds.
