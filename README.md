@@ -13,6 +13,8 @@ Services in die Konfiguration ein — danach einmal neu bauen, fertig.
   von Claude abgearbeitet.
 - **install.sh** — richtet den Host ein bzw. bringt ihn auf den Stand der Vorlage; beliebig
   oft ausführbar.
+- **migrate.py** — stellt bestehende Projekte auf die gemeinsamen Claude-Werkzeuge um und
+  entfernt auf Wunsch fest gebundene Ports.
 - **setup.sh** — kopiert das Template in ein Projekt und setzt den Compose-Namen
   (`./setup.sh <zielverzeichnis>`); bricht ab, wenn dort schon `.devcontainer/` existiert.
 - **dvc** — Host-Wrapper für die `devcontainer`-CLI, von `install.sh` nach `~/.local/bin/`
@@ -147,6 +149,14 @@ dvc port --close 8080    # schließen; ohne Port alle des aktuellen Projekts
   lauschen. Das Image braucht `socat` (in der Vorlage enthalten).
 - Über die HTTPS-Variante ist kein offener Port nötig.
 
+**Bestehende Projekte mit `ports:`:** `./migrate.py` zeigt sie an, entfernt werden sie nur auf
+Wunsch. Danach je Projekt einmal `dvc re`:
+
+```bash
+./migrate.py --remove-ports app PROJEKT...            # nur der Service app
+./migrate.py --remove-ports app,postgres PROJEKT...   # mehrere, oder: alle
+```
+
 Soll ein Port dauerhaft gebunden bleiben, am besten nur lokal und änderbar:
 `"127.0.0.1:${APP_PORT:-8080}:8080"`.
 
@@ -177,9 +187,19 @@ cd ~/bootstrap && git pull && ./install.sh   # oder nur die Werkzeuge: dvc tools
   ist ein Image mit glibc (Ubuntu, Debian), nicht Alpine.
 - Fehlt das Verzeichnis, gelten die ins Image eingebauten Versionen.
 
-**Bestehendes Projekt umstellen:** die Volume-Zeile mit `/opt/claude-tools` aus
-`docker-compose.yml` und die beiden `claude-tools`-Zeilen (`ENV PATH`, `profile.d`) aus dem
-`Dockerfile` der Vorlage übernehmen (im Dockerfile vor `USER dev`), dann einmal `dvc re`.
+**Bestehende Projekte umstellen:**
+
+```bash
+./migrate.py                # bekannte Projekte und ihren Stand anzeigen
+./migrate.py -n PROJEKT...  # Änderungen nur anzeigen
+./migrate.py PROJEKT...     # umstellen, danach je Projekt einmal: dvc re
+```
+
+Projekte mit nicht committeten Änderungen in `.devcontainer/` werden übersprungen (`--force`
+stellt sie trotzdem um, mit `.bak`). Passt eine Datei nicht zum Muster der Vorlage, bleibt das Projekt unverändert und wird gemeldet.
+Dann von Hand: die Volume-Zeile mit `/opt/claude-tools` aus `docker-compose.yml` und die beiden
+`claude-tools`-Zeilen (`ENV PATH`, `profile.d`) aus dem `Dockerfile` der Vorlage übernehmen (im
+Dockerfile als root, also vor `USER dev`).
 
 ## Toolchain aktuell halten (Renovate)
 
