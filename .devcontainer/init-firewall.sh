@@ -23,40 +23,6 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-# GitHub wechselt seine IPs laufend, eine einmalige DNS-Aufloesung veraltet. Deshalb die
-# veroeffentlichten Bereiche fuer Web und Git laden -- VOR dem Sperren, danach ist
-# api.github.com nicht mehr erreichbar. Laeuft das Skript bei aktiver Sperre erneut, gilt die
-# zuletzt geladene Liste (nur root darf sie schreiben).
-github_ranges_file=/var/lib/init-firewall/github-ranges
-
-load_github_ranges() {
-    local ranges
-    # -q: keine .curlrc auswerten (das Skript laeuft per sudo fuer den User dev)
-    ranges=$(curl -q -fsS --connect-timeout 5 --max-time 10 https://api.github.com/meta | node -e '
-        const meta = JSON.parse(require("fs").readFileSync(0, "utf8"));
-        // Nur IPv4; Praefixe kuerzer als /16 nie uebernehmen (Schutz vor z. B. 0.0.0.0/0).
-        const ok = (c) => {
-            const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\/(\d{1,2})$/.exec(c);
-            return m && m.slice(1, 5).every((o) => o <= 255) && m[5] >= 16 && m[5] <= 32;
-        };
-        const list = [...new Set([...meta.web, ...meta.git])].filter(ok);
-        if (!list.length) process.exit(1);
-        console.log(list.join("\n"));
-    ' 2>/dev/null) || return 1
-    [ -n "$ranges" ] || return 1
-    mkdir -p "$(dirname "$github_ranges_file")"
-    printf '%s\n' "$ranges" > "$github_ranges_file"
-}
-
-if ! load_github_ranges; then
-    if [ -s "$github_ranges_file" ]; then
-        echo "GitHub-IP-Bereiche nicht abrufbar, nutze die zuletzt geladene Liste." >&2
-    else
-        echo "WARNUNG: GitHub-IP-Bereiche nicht abrufbar, github.com wird nur per DNS" \
-             "freigegeben und kann bei IP-Wechsel ausfallen." >&2
-    fi
-fi
-
 iptables -F
 iptables -P OUTPUT DROP
 iptables -P INPUT DROP
@@ -84,14 +50,6 @@ allow_host api.anthropic.com
 allow_host claude.ai             # OAuth-Login (Account-Authentifizierung)
 allow_host platform.claude.com  # OAuth Token-Austausch/-Refresh/-Revoke (ersetzt console.anthropic.com)
 allow_host console.anthropic.com # Legacy-Fallback fuer OAuth
-allow_host github.com
-allow_host codeload.github.com
-if [ -s "$github_ranges_file" ]; then
-    while read -r range; do
-        iptables -A OUTPUT -d "$range" -p tcp -m multiport --dports 22,443 -j ACCEPT
-    done < "$github_ranges_file"
-    echo "GitHub: $(wc -l < "$github_ranges_file") IP-Bereiche freigegeben."
-fi
 
 # Projektspezifische interne Services werden von Claude hier ergänzt, z. B.:
 # iptables -A OUTPUT -d postgres -p tcp --dport 5432 -j ACCEPT

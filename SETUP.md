@@ -151,10 +151,11 @@ Firewall wird über `postStartCommand` aktiv (Default-Deny-Egress) und erlaubt z
 - `api.anthropic.com` — Claude-API
 - `claude.ai`, `platform.claude.com`, `console.anthropic.com` — OAuth-Login/-Refresh
   (nur für den In-Container-Login nötig; siehe Hinweis in Schritt 4)
-- `github.com`, `codeload.github.com`
 
-Das genügt, damit Claude arbeiten kann. Weitere Hosts trägt Claude bei Bedarf als
-`allow_host <host>` in `init-firewall.sh` ein.
+Das genügt, damit Claude arbeiten kann. GitHub ist bewusst nicht dabei: Push und Pull laufen auf
+dem Host, Downloads beim Image-Build oder über `add-dependency.sh`. Plugins und Marketplaces von
+GitHub lassen sich im Container deshalb nur bei geöffneter Firewall installieren. Weitere Hosts
+trägt Claude bei Bedarf als `allow_host <host>` in `init-firewall.sh` ein.
 
 ## Schritt 4 — Claude die Konfiguration anpassen lassen
 

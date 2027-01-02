@@ -289,7 +289,6 @@ Der Devcontainer läuft mit Default-Deny-Egress + Allowlist (`.devcontainer/init
 Erreichbar sind nur:
 
 - `api.anthropic.com` — Claude-API
-- `github.com`, `codeload.github.com`
 - <weitere Hosts/Services aus init-firewall.sh, z. B. `postgres:5432`>
 - DNS (Port 53)
 - <nur mit HTTPS-Variante: zusätzlich `host.docker.internal` Port 80/443 (Host-Traefik) und
