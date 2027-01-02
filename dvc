@@ -23,6 +23,11 @@ Verwendung:
   dvc re               Container neu bauen (--remove-existing-container)
   dvc stop             Alle Container (inkl. Compose-Services) zum aktuellen Verzeichnis stoppen
   dvc rm [-y|--yes]    Alle Container stoppen und entfernen (mit Rückfrage, Volumes bleiben)
+  dvc tools update     Claude Code und ACP-Agent für alle Container aktualisieren (Versionen
+                       aus dem Dockerfile der Vorlage; kein Neubau nötig). --force nimmt eine
+                       per rollback zurückgenommene Version wieder.
+  dvc tools rollback   Zur vorher aktiven Version zurück
+  dvc tools status     Installierte Versionen anzeigen
   dvc help             Diese Hilfe anzeigen
   dvc <cmd> [ARGS...]  Beliebiger devcontainer-Befehl, --workspace-folder . wird ergänzt
 
@@ -85,8 +90,204 @@ project_ps() {
   } | sort -u
 }
 
+# --- Gemeinsame Werkzeuge ------------------------------------------------------------
+# Claude Code und claude-agent-acp liegen einmal auf dem Host und sind in jedem Container
+# nur lesbar unter /opt/claude-tools eingehängt:
+#   <version>/bin           Startskripte (einziger Teil im PATH der Container)
+#   <version>/libexec/node  eigenes Node, damit das Node des Projekts egal ist
+#   current                 Symlink auf die aktive Version
+tools_dir="${CLAUDE_TOOLS_DIR:-$HOME/.local/share/claude-tools}"
+tools_keep="${DVC_TOOLS_KEEP:-3}"
+
+die() { echo "dvc: $*" >&2; exit 1; }
+
+# Vor dem Containerstart anlegen: Fehlt das Verzeichnis, legt Docker es als root an.
+ensure_tools_dir() {
+  if [ -d "$tools_dir" ] && [ ! -w "$tools_dir" ]; then
+    rmdir "$tools_dir" 2>/dev/null \
+      || die "$tools_dir gehört einem anderen User und ist nicht leer. Bitte Besitzer korrigieren."
+    echo "dvc: $tools_dir war von Docker als root angelegt und wurde neu erstellt." >&2
+    echo "dvc: Bereits laufende Container sehen es erst nach einem Neustart." >&2
+  fi
+  mkdir -p "$tools_dir"
+}
+
+tools_current() { readlink "$tools_dir/current" 2>/dev/null || true; }
+
+# Vollständige Versionen, zuletzt aktivierte zuerst.
+tools_versions() {
+  local f
+  (cd "$tools_dir" 2>/dev/null && ls -t claude-*/.complete 2>/dev/null || true) \
+    | while read -r f; do echo "${f%/.complete}"; done
+}
+
+tools_activate() {
+  rm -f "$tools_dir/.current.new"
+  ln -s "$1" "$tools_dir/.current.new"
+  # Atomar ersetzen: -T (GNU) bzw. -h (BSD) folgt dem alten Symlink nicht.
+  mv -Tf "$tools_dir/.current.new" "$tools_dir/current" 2>/dev/null \
+    || mv -fh "$tools_dir/.current.new" "$tools_dir/current"
+}
+
+# Befehlszeilen aller Container-Prozesse; schlägt fehl, wenn sie sich nicht ermitteln lassen.
+container_processes() {
+  local ids id
+  ids="$(docker ps -q)" || return 1
+  for id in $ids; do
+    docker top "$id" -eo pid,args || { ! docker ps -q | grep -qx "$id"; } || return 1
+  done
+}
+
+tools_prune() {
+  local current processes v n=0
+  current="$(tools_current)"
+  if ! processes="$(container_processes 2>/dev/null)"; then
+    echo "dvc: Laufende Prozesse nicht ermittelbar, alte Versionen bleiben liegen." >&2
+    return 0
+  fi
+  for v in $(tools_versions); do
+    n=$((n + 1))
+    if [ "$n" -le "$tools_keep" ] || [ "$v" = "$current" ]; then continue; fi
+    case "$processes" in
+      *"/opt/claude-tools/$v/"*) echo "Behalten, noch in Benutzung: $v" ;;
+      *) echo "Alte Version entfernt: $v"; rm -rf "${tools_dir:?}/$v" ;;
+    esac
+  done
+}
+
+dockerfile_arg() { sed -n "s/^ARG $1=//p" "$2" | head -n 1; }
+
+tools_install() {  # VERSIONSNAME CLAUDE ACP NODE
+  local image="node:$4-trixie-slim" stage
+  stage="$(mktemp -d "$tools_dir/.stage.XXXXXX")"
+  chmod 755 "$stage"
+  mkdir "$stage/bin" "$stage/libexec"
+  cat > "$stage/bin/claude" <<'LAUNCHER'
+#!/bin/sh
+root=$(dirname "$(dirname "$(readlink -f "$0")")")
+exec "$root/node_modules/.bin/claude" "$@"
+LAUNCHER
+  cat > "$stage/bin/claude-agent-acp" <<'LAUNCHER'
+#!/bin/sh
+root=$(dirname "$(dirname "$(readlink -f "$0")")")
+exec "$root/libexec/node" "$root/node_modules/.bin/claude-agent-acp" "$@"
+LAUNCHER
+  chmod 755 "$stage/bin/claude" "$stage/bin/claude-agent-acp"
+
+  # --entrypoint: Das Startskript des Node-Images liegt in /usr/local/bin und damit außerhalb
+  # des gekürzten PATH beim Probelauf.
+  docker pull -q "$image" >/dev/null \
+    && docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$stage:/out" \
+    --entrypoint /bin/sh "$image" -ec '
+      npm install --prefix /out --no-audit --no-fund --no-update-notifier --loglevel=error \
+        "@anthropic-ai/claude-code@$1" "@agentclientprotocol/claude-agent-acp@$2"
+      cp "$(command -v node)" /out/libexec/node' sh "$2" "$3" \
+    || { rm -rf "$stage"; return 1; }
+
+  # Probelauf wie im Projekt-Container: nur lesbar, ohne Netz, ohne Node im PATH.
+  echo "Prüfe die neue Version ..."
+  docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp -e PATH=/usr/bin:/bin \
+    -v "$stage:/opt/claude-tools/$1:ro" --entrypoint /bin/sh "$image" -ec '
+      "$1/bin/claude" --version
+      init="{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{}}}"
+      { echo "$init"; sleep 5; } | CLAUDE_AGENT_ACP_PROTOCOL=v1 timeout 30 "$1/bin/claude-agent-acp" \
+        > /tmp/acp.out 2>/tmp/acp.err || true
+      grep -q "\"protocolVersion\":1" /tmp/acp.out || { cat /tmp/acp.err >&2; exit 1; }
+      echo "claude-agent-acp antwortet"' sh "/opt/claude-tools/$1" \
+    || { rm -rf "$stage"; return 1; }
+
+  rm -rf "${tools_dir:?}/$1"  # unvollständiger Rest
+  mv "$stage" "$tools_dir/$1"
+  touch "$tools_dir/$1/.complete"
+}
+
+tools_update() {
+  local force=0 template dockerfile claude acp node version
+  case "${1-}" in
+    "") ;;
+    --force) force=1 ;;
+    *) die "unbekannte Option '$1' (erlaubt: --force)" ;;
+  esac
+  case "$tools_keep" in ""|*[!0-9]*|0) die "DVC_TOOLS_KEEP muss eine Zahl ab 1 sein" ;; esac
+
+  template="${DVC_TEMPLATE:-$(cat "${XDG_CONFIG_HOME:-$HOME/.config}/dvc/template" 2>/dev/null || true)}"
+  [ -n "$template" ] || die "Ort der Vorlage unbekannt. Einmal install.sh in der Vorlage ausführen."
+  dockerfile="$template/.devcontainer/Dockerfile"
+  [ -f "$dockerfile" ] || die "$dockerfile nicht gefunden. Vorlage verschoben? Dann dort install.sh ausführen."
+  claude="$(dockerfile_arg CLAUDE_CODE_VERSION "$dockerfile")"
+  acp="$(dockerfile_arg CLAUDE_AGENT_ACP_VERSION "$dockerfile")"
+  node="$(dockerfile_arg NODE_VERSION "$dockerfile")"
+  # Nur echte Versionsnummern: Die Werte landen in Pfaden und docker-Aufrufen.
+  printf '%s\n' "$claude" | grep -Eqx '[0-9]+(\.[0-9]+){2}(-[0-9A-Za-z.]+)?' \
+    && printf '%s\n' "$acp" | grep -Eqx '[0-9]+(\.[0-9]+){2}(-[0-9A-Za-z.]+)?' \
+    && printf '%s\n' "$node" | grep -Eqx '[0-9]+(\.[0-9]+){0,2}' \
+    || die "Versionen in $dockerfile nicht lesbar (Claude '$claude', ACP '$acp', Node '$node')"
+  version="claude-${claude}_acp-${acp}_node-${node}"
+
+  ensure_tools_dir
+  if command -v flock >/dev/null; then
+    exec 9> "$tools_dir/.lock"
+    flock -n 9 || die "Ein anderes 'dvc tools' läuft gerade."
+  fi
+  rm -rf "$tools_dir"/.stage.*  # Reste abgebrochener Läufe
+
+  if [ "$force" -eq 0 ] && [ "$(cat "$tools_dir/.held" 2>/dev/null || true)" = "$version" ]; then
+    echo "$version wurde per rollback zurückgenommen, aktiv bleibt $(tools_current)."
+    echo "Trotzdem aktivieren: dvc tools update --force"
+    return 0
+  fi
+  if [ "$(tools_current)" = "$version" ] && [ -f "$tools_dir/$version/.complete" ]; then
+    echo "Bereits aktuell: $version"
+  else
+    if [ ! -f "$tools_dir/$version/.complete" ]; then
+      echo "Installiere $version ..."
+      tools_install "$version" "$claude" "$acp" "$node" \
+        || die "Installation fehlgeschlagen, es bleibt alles beim Alten."
+    fi
+    touch "$tools_dir/$version/.complete"  # Reihenfolge für rollback und Aufräumen
+    tools_activate "$version"
+    echo "Aktiv: $version (offene Chats wechseln beim nächsten Start ihres Agenten)"
+  fi
+  rm -f "$tools_dir/.held"
+  tools_prune
+}
+
+tools_rollback() {
+  local current previous
+  current="$(tools_current)"
+  [ -n "$current" ] || die "Noch keine Version aktiv. Zuerst: dvc tools update"
+  previous="$(tools_versions | awk -v c="$current" 'found { print; exit } $0 == c { found = 1 }')"
+  [ -n "$previous" ] || die "Keine ältere Version als $current vorhanden."
+  # Nur die neueste zurückgenommene Version merken, auch bei mehrfachem rollback.
+  [ -f "$tools_dir/.held" ] || printf '%s\n' "$current" > "$tools_dir/.held"
+  tools_activate "$previous"
+  echo "Aktiv: $previous (vorher $current)"
+}
+
+tools_status() {
+  local current v
+  current="$(tools_current)"
+  echo "Verzeichnis: $tools_dir"
+  [ -n "$current" ] || { echo "Noch keine Version aktiv. Zuerst: dvc tools update"; return 0; }
+  for v in $(tools_versions); do
+    if [ "$v" = "$current" ]; then echo "* $v"; else echo "  $v"; fi
+  done
+}
+
+case "${1-}" in
+  up|re) ensure_tools_dir ;;
+esac
+
 case "${1-}" in
   ""|help|-h|--help)  usage ;;
+  tools)
+    case "${2-}" in
+      update)   tools_update "${@:3}" ;;
+      rollback) tools_rollback ;;
+      status)   tools_status ;;
+      *)        die "Verwendung: dvc tools update [--force] | rollback | status" ;;
+    esac
+    ;;
   up)   devcontainer up --workspace-folder . ${config_args[@]+"${config_args[@]}"} "${@:2}" ;;
   sh)   devcontainer exec --workspace-folder . ${config_args[@]+"${config_args[@]}"} bash "${@:2}" ;;
   re)   devcontainer up --workspace-folder . ${config_args[@]+"${config_args[@]}"} --remove-existing-container ;;

@@ -11,17 +11,32 @@ Services in die Konfiguration ein — danach einmal neu bauen, fertig.
   Details zu jeder Konfigurationsdatei und Anbindung von IntelliJ IDEA per ACP.
 - **BOOTSTRAP.md** — Anweisungen für Claude selbst; wird ins Zielprojekt kopiert und dort
   von Claude abgearbeitet.
+- **install.sh** — richtet den Host ein bzw. bringt ihn auf den Stand der Vorlage; beliebig
+  oft ausführbar.
 - **setup.sh** — kopiert das Template in ein Projekt und setzt den Compose-Namen
   (`./setup.sh <zielverzeichnis>`); bricht ab, wenn dort schon `.devcontainer/` existiert.
-- **dvc** — Host-Wrapper für die `devcontainer`-CLI. Einmalig nach `~/.local/bin/` legen;
-  steuert danach in jedem Projekt den Container im aktuellen Verzeichnis (`dvc up`,
+- **dvc** — Host-Wrapper für die `devcontainer`-CLI, von `install.sh` nach `~/.local/bin/`
+  kopiert; steuert in jedem Projekt den Container im aktuellen Verzeichnis (`dvc up`,
   `dvc sh`, `dvc re`, …). Muss – anders als die übrigen Skripte – *nicht* pro Projekt
   kopiert werden.
 
 ## Voraussetzungen
 
-Docker und die `devcontainer` CLI (`npm install -g @devcontainers/cli`). Einmalig `USER_UID`/`USER_GID` exportieren, damit Dateien
-im gemounteten Workspace dem Host-User gehören:
+Docker, Python 3 und die `devcontainer` CLI (`npm install -g @devcontainers/cli`). Den Rest
+richtet `install.sh` ein:
+
+```bash
+git clone <diese-vorlage> ~/bootstrap
+~/bootstrap/install.sh
+```
+
+Es kopiert `dvc` und den ACP-Wrapper nach `~/.local/bin/`, trägt `USER_UID`/`USER_GID` ins
+Shell-Profil und den Agenten in `~/.jetbrains/acp.json` ein und installiert Claude Code und
+den ACP-Agenten für alle Container (siehe [unten](#claude-code-und-acp-agent-für-alle-container)).
+Jeder Schritt ändert nur, was noch fehlt; Probleme stehen gesammelt am Ende. Ersetzte Dateien
+bleiben als `.bak` liegen. Die folgenden Abschnitte beschreiben dieselben Schritte von Hand.
+
+`USER_UID`/`USER_GID` exportieren, damit Dateien im gemounteten Workspace dem Host-User gehören:
 
 ```bash
 echo 'export USER_UID=$(id -u)' >> ~/.bashrc
@@ -39,8 +54,7 @@ Host einrichten (Traefik + Wildcard-DNS, nur Linux mit Docker Engine). Projekte 
 dann zusätzlich eine zuschaltbare HTTPS-Variante — Details in
 [SETUP.md](SETUP.md#voraussetzungen).
 
-Empfohlen: das mitgelieferte `dvc`-Skript einmalig nach `~/.local/bin/` legen (muss in
-`$PATH` sein). Es kürzt die `devcontainer`-Aufrufe ab und steuert immer den Container im
+Das mitgelieferte `dvc`-Skript nach `~/.local/bin/` legen (muss in `$PATH` sein). Es kürzt die `devcontainer`-Aufrufe ab und steuert immer den Container im
 aktuellen Verzeichnis:
 
 ```bash
@@ -54,6 +68,7 @@ install -m755 dvc ~/.local/bin/dvc
 | `dvc re` | Container neu bauen (`--remove-existing-container`) |
 | `dvc stop` | Alle Container (inkl. weiterer Compose-Services) zum aktuellen Verzeichnis stoppen |
 | `dvc rm` | Alle Container stoppen und entfernen (mit Rückfrage; Volumes bleiben erhalten) |
+| `dvc tools …` | Claude Code und ACP-Agent für alle Container: `update`, `rollback`, `status` |
 | `dvc help` | Hilfe anzeigen |
 
 Weitere Argumente werden an `devcontainer` durchgereicht, `--workspace-folder .` wird
@@ -116,6 +131,30 @@ Die Firewall blockiert Paket-Registries zur Laufzeit. Vom Host aus `./add-depend
 ausführen — es öffnet die Firewall kurzzeitig und schließt sie danach wieder. Das Skript
 läuft ausschließlich auf dem Host, damit ein Agent im Container das Öffnen nicht selbst
 auslösen kann.
+
+## Claude Code und ACP-Agent für alle Container
+
+Beide liegen einmal auf dem Host in `~/.local/share/claude-tools` und sind in jedem Container
+nur lesbar unter `/opt/claude-tools` eingehängt. Ein Update gilt damit sofort für alle
+Container, ohne Neubau:
+
+```bash
+cd ~/bootstrap && git pull && ./install.sh   # oder nur die Werkzeuge: dvc tools update
+```
+
+- Installiert werden die Versionen aus `.devcontainer/Dockerfile` der Vorlage. Offene Chats
+  wechseln erst, wenn ihr Agent neu startet.
+- `dvc tools rollback` aktiviert die vorher aktive Version. `dvc tools update` und `install.sh`
+  lassen die zurückgenommene dann aus, bis es eine neuere gibt (oder mit `--force`).
+- Die letzten drei Versionen bleiben liegen (`DVC_TOOLS_KEEP`), ältere nur, solange ein
+  Container sie benutzt.
+- Der ACP-Agent bringt sein eigenes Node mit, das Node des Projekts ist egal. Voraussetzung
+  ist ein Image mit glibc (Ubuntu, Debian), nicht Alpine.
+- Fehlt das Verzeichnis, gelten die ins Image eingebauten Versionen.
+
+**Bestehendes Projekt umstellen:** die Volume-Zeile mit `/opt/claude-tools` aus
+`docker-compose.yml` und die beiden `claude-tools`-Zeilen (`ENV PATH`, `profile.d`) aus dem
+`Dockerfile` der Vorlage übernehmen (im Dockerfile vor `USER dev`), dann einmal `dvc re`.
 
 ## Toolchain aktuell halten (Renovate)
 

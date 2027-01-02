@@ -15,6 +15,9 @@ services:
     volumes:
       - ..:/workspace:cached
       - claude-config:/home/dev/.claude
+      # Claude Code und ACP-Agent vom Host, für alle Container gemeinsam (dvc tools update).
+      # Nur lesbar, damit kein Container die Werkzeuge der anderen verändern kann.
+      - ${CLAUDE_TOOLS_DIR:-${HOME}/.local/share/claude-tools}:/opt/claude-tools:ro
     environment:
       # Langlebiger OAuth-Token vom Host (per `claude setup-token` erzeugt).
       # Wert kommt aus .devcontainer/.env (gitignored) oder der Host-Umgebung.

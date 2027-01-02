@@ -57,6 +57,8 @@ wie in `SETUP.md` (Abschnitt „Voraussetzungen") zu setzen und mit `dvc re` neu
 
 ## Versionierung der Toolchain
 
+Im Container haben `claude` und `claude-agent-acp` aus `/opt/claude-tools` (vom Host, nur lesbar,
+Update dort per `dvc tools update`) Vorrang; die im Image installierten sind der Rückfall.
 Node, Claude Code und Claude Agent ACP sind in `.devcontainer/Dockerfile` über `ARG`s gepinnt
 (`NODE_VERSION`, `CLAUDE_CODE_VERSION`, `CLAUDE_AGENT_ACP_VERSION`). Updates dort anheben
 (oder per `--build-arg`), nicht die `RUN`-Zeile anfassen.

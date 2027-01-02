@@ -37,6 +37,10 @@ den Schritten unten.
 
 ## Voraussetzungen
 
+`install.sh` erledigt alles in diesem Abschnitt außer der Installation von Docker, Python 3 und
+`devcontainer` CLI, dazu die [einmalige Einrichtung](#einmalige-einrichtung-host-weit) für die
+IDE. Von Hand:
+
 Docker und die `devcontainer` CLI installiert, `USER_UID`/`USER_GID` in `~/.bashrc` gesetzt
 (sorgt dafür, dass Dateien im gemounteten Workspace dem Host-User gehören):
 

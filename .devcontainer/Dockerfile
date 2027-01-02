@@ -35,5 +35,10 @@ RUN if getent passwd ${USER_UID} > /dev/null; then \
 COPY init-firewall.sh /usr/local/bin/init-firewall.sh
 RUN chmod +x /usr/local/bin/init-firewall.sh
 
+# Gemeinsame Werkzeuge vom Host (dvc tools update) haben Vorrang vor den oben installierten
+# Versionen; fehlen sie, gelten diese. profile.d: Login-Shells setzen PATH neu.
+ENV PATH=/opt/claude-tools/current/bin:$PATH
+RUN echo 'PATH=/opt/claude-tools/current/bin:$PATH' > /etc/profile.d/claude-tools.sh
+
 USER dev
 WORKDIR /workspace
