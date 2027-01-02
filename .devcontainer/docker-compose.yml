@@ -27,7 +27,7 @@ services:
     cap_add: ["NET_ADMIN", "NET_RAW", "SETUID", "SETGID", "AUDIT_WRITE"]
     networks: [devnet]
     # Projektspezifische Services und Umgebungsvariablen werden von Claude hier ergänzt,
-    # z. B.: environment, depends_on
+    # z. B.: environment, depends_on. Keine `ports:`, Ports öffnet `dvc port` auf dem Host.
 
   # Projektspezifische Services (Datenbank, Cache, etc.) werden von Claude hier ergänzt.
 

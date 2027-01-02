@@ -52,8 +52,9 @@ stat -c '%u %g' /workspace
 Weichen sie ab, fehlen auf dem Host `USER_UID`/`USER_GID` (Compose fällt dann still auf
 1000 zurück) — im Container nicht behebbar, in Schritt 7 melden.
 
-Bei „Ja" in Schritt 0: Server und Ports ermitteln, die über HTTPS erreichbar sein sollen
-(Dev-Server, Backend, Sidecars wie Mailpit) — gebraucht in Schritt 4b.
+Alle Ports ermitteln, die man vom Host aus brauchen kann (Dev-Server, Backend, Debugger,
+Datenbank, Sidecars wie Mailpit) — gebraucht für die README in Schritt 6b. Bei „Ja" in
+Schritt 0 außerdem festhalten, welche davon über HTTPS erreichbar sein sollen (Schritt 4b).
 
 ## Schritt 2 — `.devcontainer/Dockerfile` anpassen
 
@@ -85,6 +86,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3 python3
   vorhandenen Map-Block ergänzen, die Zeile `CLAUDE_CODE_OAUTH_TOKEN` dabei **nicht**
   entfernen
 - `depends_on:` entsprechend setzen
+- **Kein** `ports:`, auch nicht bei Datenbanken und anderen Services. Fest gebundene Ports
+  kollidieren, sobald mehrere Projekte laufen. Der Benutzer öffnet Ports bei Bedarf auf dem
+  Host mit `dvc port` (Schritt 6b). `ports:` aus einer projekteigenen Compose-Datei nicht
+  übernehmen; nur wenn der Benutzer einen dauerhaft gebundenen Port verlangt, dann an
+  `127.0.0.1` und änderbar: `"127.0.0.1:${APP_PORT:-8080}:8080"`
 - **Keine** Traefik-Labels, kein `dns:` und kein `DEV_HTTPS_DOMAIN` in diese Datei — die
   Standardkonfiguration muss ohne Traefik auf dem Host laufen. Das gehört ausschließlich in
   die HTTPS-Variante (Schritt 4b)
@@ -116,7 +122,8 @@ volumes:
 - `postCreateCommand`: Weiteren benannten Eintrag im `postCreateCommand`-Objekt ergänzen;
   den Eintrag `claude-onboarding` nicht entfernen (er sorgt dafür, dass die interaktive
   `claude`-CLI bei gesetztem `CLAUDE_CODE_OAUTH_TOKEN` ohne Login startet)
-- `forwardPorts`: Ports der Anwendung eintragen
+- `forwardPorts`: Ports der Anwendung eintragen (werten nur IDEs wie VS Code aus, die
+  devcontainer-CLI und damit `dvc` ignorieren sie)
 - `name`: Sinnvollen Namen setzen
 
 Beispiele für Einträge im `postCreateCommand`-Objekt:
@@ -227,8 +234,8 @@ services:
   `host.docker.internal` (Host-Traefik). Hängt am Standard-`postStartCommand` noch etwas
   dran, mit `&&` beibehalten.
 
-`postCreateCommand` (inkl. `claude-onboarding`) und `forwardPorts` unverändert übernehmen —
-`localhost` bleibt so als Fallback erreichbar.
+`postCreateCommand` (inkl. `claude-onboarding`) und `forwardPorts` unverändert übernehmen.
+Über `localhost` ist die App auch in dieser Variante mit `dvc port` erreichbar.
 
 **3. App-Konfiguration** — was sich über Umgebungsvariablen lösen lässt, in den
 `environment:`-Block der Override-Datei (wirkt nur in der HTTPS-Variante). Projektcode nicht
@@ -309,7 +316,51 @@ HTTPS-Variante unter `https://<subdomain>.<DEV_HTTPS_DOMAIN>` erreichbar. Änder
   Benutzer vom Host aus mit `./add-dependency.sh` — nicht selbst versuchen.
 - Weitere Hosts nur dauerhaft freigeben, indem sie per `allow_host <host>` in
   `init-firewall.sh` eingetragen werden (wirksam nach Container-Neustart).
+- Keine `ports:` in die Compose-Dateien eintragen. Der Benutzer öffnet Ports auf dem Host mit
+  `dvc port <port>`, siehe README. Kommt ein Server oder Port hinzu, die Tabelle dort ergänzen.
 ```
+
+## Schritt 6b — `README.md`: Abschnitt zu den Ports
+
+Die `README.md` im Projekt-Wurzelverzeichnis um den Abschnitt unten ergänzen (fehlt die
+Datei, mit dem Projektnamen als Überschrift neu anlegen). Gibt es den Abschnitt schon, nur
+ihn ersetzen; alle übrigen Inhalte unverändert lassen. Nennt die README an anderer Stelle
+fest gebundene Ports des Devcontainers, das in Schritt 7 melden.
+
+- Eine Zeile je Port aus Schritt 1, den man vom Host aus brauchen kann. Nur Ports, die sich
+  aus dem Projekt belegen lassen (Konfiguration, Startskripte, Compose-Services), keine
+  geratenen.
+- Port ist der, auf dem der Server **im Container** lauscht. Läuft er in einem anderen
+  Compose-Service, den Service voranstellen: `dvc port postgres:5432`.
+- Hat das Projekt keinen solchen Port, den Abschnitt weglassen und das in Schritt 7 sagen.
+
+Vorlage (Tabellenzeilen sind Beispiele):
+
+````markdown
+## Ports des Devcontainers
+
+Der Devcontainer bindet keine Ports fest an den Host. Bei Bedarf auf dem Host im
+Projektordner öffnen, der Container muss laufen, ein Neubau ist nicht nötig:
+
+| Was | Port | Öffnen mit |
+|---|---|---|
+| Backend (Spring Boot) | 8080 | `dvc port 8080` |
+| Frontend (Vite) | 5173 | `dvc port 5173` |
+| Java-Debugger, nur bei Start mit JDWP | 5005 | `dvc port 5005` |
+| PostgreSQL | 5432 | `dvc port postgres:5432` |
+
+Danach unter `localhost:<port>` erreichbar, bis `Strg+C`.
+
+```bash
+dvc port -d 8080 5173   # im Hintergrund
+dvc port 9090:8080      # anderer Port auf dem Host, falls 8080 belegt ist
+dvc port ls             # alle offenen Ports anzeigen
+dvc port --close 8080   # schließen
+```
+
+<nur mit HTTPS-Variante: Die App ist dort ohne offenen Port unter
+`https://<subdomain>.<DEV_HTTPS_DOMAIN>` erreichbar.>
+````
 
 ## Schritt 7 — Dem Benutzer Bescheid geben
 
@@ -319,6 +370,7 @@ Wenn du alle Dateien angepasst hast, teile dem Benutzer mit:
    ```bash
    devcontainer up --workspace-folder . --build-no-cache
    ```
+   Dazu die Ports, die er mit `dvc port` öffnen kann (Abschnitt in der README, Schritt 6b)
 3. Falls nötig: was du nicht automatisch ermitteln konntest und manuell geklärt werden muss
 4. Falls die UID/GID-Prüfung aus Schritt 1 abweicht: `USER_UID`/`USER_GID` auf dem Host
    setzen (Shell-Profil oder `.devcontainer/.env`, siehe SETUP.md „Voraussetzungen") —

@@ -223,7 +223,7 @@ Claude Code lädt `BOOTSTRAP.md` **nicht** automatisch. Weise Claude nach dem St
 
 Claude liest die vorhandenen Projektdateien (`build.gradle.kts`, `package.json`, `pom.xml`,
 `requirements.txt`, projektinterne `docker-compose.yml`, …) und passt die vier
-Template-Dateien sowie die `CLAUDE.md` an:
+Template-Dateien sowie `CLAUDE.md` und `README.md` an:
 
 | Datei | Was Claude ergänzt |
 |---|---|
@@ -233,6 +233,7 @@ Template-Dateien sowie die `CLAUDE.md` an:
 | `init-firewall.sh` | Firewall-Regeln für interne Services; OAuth-Hosts entfernen, wenn per Setup-Token authentifiziert |
 | `https/devcontainer.json`, `docker-compose.https.yml` | nur bei Bedarf: zuschaltbare HTTPS-Variante über den Host-Traefik |
 | `CLAUDE.md` (Projektwurzel) | Abschnitt zu Firewall/`WebFetch` — neu angelegt oder nur dieser Abschnitt aktualisiert |
+| `README.md` (Projektwurzel) | Abschnitt „Ports des Devcontainers": welche Ports sich mit `dvc port` öffnen lassen |
 
 Claude führt dabei **keine Builds oder Installationen** aus — nur Konfigurationsdateien
 bearbeiten. Am Ende nennt Claude den Rebuild-Befehl für Schritt 5.

@@ -1,0 +1,490 @@
+#!/usr/bin/env python3
+"""Öffnet Ports eines Devcontainers auf dem Host, ohne den Container neu zu bauen.
+Wird von 'dvc port' aufgerufen, erstes Argument ist der Projektordner.
+
+Jeder Port hat einen eigenen Prozess, der auf 127.0.0.1 lauscht. Zum Devcontainer selbst
+geht es je Verbindung über 'docker exec ... socat', also an dessen Loopback: unabhängig von
+der Firewall im Container und auch zu Servern, die nur auf localhost lauschen. Der Container
+wird bei jeder Verbindung neu gesucht, deshalb übersteht ein offener Port auch 'dvc re'.
+"""
+import argparse
+import asyncio
+import errno
+import fcntl
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "dvc", "ports")
+
+# 127.0.0.1, außer der Server lauscht nur auf ::1 (z. B. Vite mit "localhost"). Beides zu
+# probieren ginge nicht: Ein zweiter Verbindungsaufbau kann Debugger u. ä. stören.
+RELAY = r'''
+p=$(printf %04X "$1")
+if ! grep -qi ": \(0100007F\|00000000\):$p 00000000:0000 0A" /proc/net/tcp &&
+   grep -qi ": 00000000000000000000000001000000:$p 0*:0000 0A" /proc/net/tcp6 2>/dev/null
+then exec socat - "TCP6:[::1]:$1"
+fi
+exec socat - "TCP4:127.0.0.1:$1"
+'''
+
+
+def die(text):
+    sys.exit(f"dvc port: {text}")
+
+
+# --- Container ---------------------------------------------------------------------------
+
+def running_containers():
+    """Laufende Container, neueste zuerst; None, wenn docker nicht antwortet."""
+    labels = ("devcontainer.local_folder", "com.docker.compose.project", "com.docker.compose.service")
+    fmt = "\t".join(["{{.ID}}", "{{.Image}}"] + ['{{.Label "%s"}}' % l for l in labels])
+    try:
+        r = subprocess.run(["docker", "ps", "--no-trunc", "--format", fmt], capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL)
+    except OSError:
+        return None
+    if r.returncode != 0:
+        return None
+    keys = ("id", "image", "folder", "project", "service")
+    return [dict(zip(keys, l.split("\t"))) for l in r.stdout.splitlines() if l.count("\t") == 4]
+
+
+def find_main(containers, folder):
+    return next((c for c in containers if c["folder"] == folder), None)
+
+
+def find_service(containers, main, service):
+    """Container von 'service' im Compose-Projekt von 'main'."""
+    if service == (main["service"] or "app"):
+        return main
+    return next((c for c in containers
+                 if c["project"] and c["project"] == main["project"] and c["service"] == service), None)
+
+
+# --- Verzeichnis der offenen Ports ---------------------------------------------------------
+# Eine Datei je Host-Port. Ihr Prozess hält sie gesperrt, solange er lebt. Ist sie nicht
+# gesperrt, ist sie ein Rest (Absturz, Neustart des Rechners), und die PID darin ist wertlos.
+
+def state_path(port):
+    return os.path.join(STATE, f"{port}.json")
+
+
+def locked(fd):
+    """Nicht blockierend sperren; False, wenn ein anderer Prozess die Sperre hält."""
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
+
+
+def claim(port):
+    """Statusdatei anlegen und sperren. Der Port selbst ist bereits gebunden."""
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    path = state_path(port)
+    while True:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:  # zwischen open und flock als Rest gelöscht?
+            if os.stat(path).st_ino == os.fstat(fd).st_ino:
+                os.truncate(fd, 0)
+                return fd
+        except FileNotFoundError:
+            pass
+        os.close(fd)
+
+
+def lookup(port):
+    """(fd, Eintrag) eines offenen Ports oder None; räumt Reste auf."""
+    path = state_path(port)
+    for _ in range(20):
+        try:
+            fd = os.open(path, os.O_RDWR)
+        except FileNotFoundError:
+            return None
+        if locked(fd):
+            os.unlink(path)
+            os.close(fd)
+            return None
+        try:
+            return fd, json.loads(os.pread(fd, 65536, 0))
+        except ValueError:  # wird gerade geschrieben
+            os.close(fd)
+            time.sleep(0.05)
+    return None
+
+
+def open_ports():
+    try:
+        ports = sorted(int(n[:-5]) for n in os.listdir(STATE) if n.endswith(".json") and n[:-5].isdigit())
+    except FileNotFoundError:
+        return []
+    entries = []
+    for port in ports:
+        found = lookup(port)
+        if found:
+            os.close(found[0])
+            entries.append(found[1])
+    return entries
+
+
+# --- Weiterleitung ---------------------------------------------------------------------------
+
+class Forwarder:
+    def __init__(self, sock, entry):
+        self.sock, self.entry = sock, entry
+        self.direct = sys.platform.startswith("linux")
+        self.procs = set()
+        self.last_report = None
+
+    def report(self, text):
+        if text != self.last_report:  # Browser versuchen es oft mehrfach
+            self.last_report = text
+            print(f"{self.entry['port']}: {text}", file=sys.stderr, flush=True)
+
+    async def run(self):
+        loop, stop = asyncio.get_running_loop(), asyncio.Event()
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            loop.add_signal_handler(sig, stop.set)
+        server = await asyncio.start_server(self.handle, sock=self.sock)
+        await stop.wait()
+        try:
+            os.unlink(state_path(self.entry["port"]))
+        except FileNotFoundError:
+            pass
+        server.close()
+        for proc in self.procs:
+            if proc.returncode is None:
+                proc.terminate()
+
+    async def handle(self, reader, writer):
+        try:
+            await self.connect(reader, writer)
+        except Exception as e:  # eine Verbindung darf die übrigen nicht mitreißen
+            self.report(str(e) or type(e).__name__)
+        finally:
+            writer.close()
+
+    async def connect(self, reader, writer):
+        e = self.entry
+        containers = await asyncio.get_running_loop().run_in_executor(None, running_containers)
+        if containers is None:
+            return self.report("docker antwortet nicht")
+        main = find_main(containers, e["folder"])
+        target = main and find_service(containers, main, e["service"])
+        if not target:
+            return self.report(f"Container '{e['service']}' läuft nicht")
+        relay = ["sh", "-c", RELAY, "dvc-port", str(e["target"])]
+        if target is main:
+            return await self.pipe(reader, writer, ["docker", "exec", "-i", main["id"]] + relay)
+        # Andere Services haben keine Firewall, aber meist auch kein socat.
+        if self.direct:
+            streams = await self.open_direct(target["id"])
+            if streams:
+                return await self.splice(reader, writer, *streams)
+        # Container-IPs vom Host aus nicht erreichbar (Docker Desktop): Hilfscontainer mit dem
+        # Image des Devcontainers im Netz des Services.
+        await self.pipe(reader, writer, ["docker", "run", "--rm", "-i", "--network", "container:" + target["id"],
+                                         "--entrypoint", relay[0], main["image"]] + relay[1:])
+
+    async def open_direct(self, container):
+        proc = await asyncio.create_subprocess_exec(
+            "docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}", container,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        ips = (await proc.communicate())[0].decode().split()
+        for ip in ips:
+            try:
+                return await asyncio.wait_for(asyncio.open_connection(ip, self.entry["target"]), 2)
+            except ConnectionRefusedError:
+                raise Exception(f"'{self.entry['service']}' nimmt auf Port {self.entry['target']} "
+                                "keine Verbindungen an") from None
+            except (OSError, asyncio.TimeoutError):
+                pass
+        self.direct = False
+        return None
+
+    async def splice(self, reader, writer, remote_reader, remote_writer):
+        try:
+            await asyncio.gather(pump(reader, remote_writer), pump(remote_reader, writer))
+        finally:
+            remote_writer.close()
+
+    async def pipe(self, reader, writer, command):
+        proc = await asyncio.create_subprocess_exec(
+            *command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.procs.add(proc)
+        errors = asyncio.ensure_future(proc.stderr.read())
+        up = asyncio.ensure_future(pump(reader, proc.stdin))
+        try:
+            await pump(proc.stdout, writer)
+            # Ende der Eingabe beendet socat im Container. Ein Abbruch von 'docker exec' allein
+            # ließe es dort weiterlaufen, deshalb erst nach einer Frist.
+            up.cancel()
+            proc.stdin.close()
+            try:
+                await asyncio.wait_for(drain(proc), 3)
+            except asyncio.TimeoutError:
+                proc.terminate()
+                await drain(proc)
+            lines = (await errors).decode(errors="replace").strip().splitlines()
+            if proc.returncode > 0 and lines:
+                if "Connection refused" in lines[-1]:
+                    self.report(f"im Container lauscht nichts auf Port {self.entry['target']}")
+                elif "reset by peer" not in lines[-1] and "Broken pipe" not in lines[-1]:
+                    self.report(lines[-1])
+            else:
+                self.last_report = None
+        finally:
+            self.procs.discard(proc)
+
+
+async def pump(reader, writer):
+    try:
+        while True:
+            data = await reader.read(65536)
+            if not data:
+                break
+            writer.write(data)
+            await writer.drain()
+        if writer.can_write_eof():
+            writer.write_eof()
+    except OSError:  # Gegenseite weg
+        pass
+
+
+async def drain(proc):
+    while await proc.stdout.read(65536):
+        pass
+    await proc.wait()
+
+
+# --- Befehle -----------------------------------------------------------------------------------
+
+def port_number(text):
+    if not (text.isascii() and text.isdigit() and 1 <= int(text) <= 65535):
+        die(f"'{text}' ist kein Port (1 bis 65535)")
+    return int(text)
+
+
+def parse_spec(spec):
+    """[SERVICE:][HOSTPORT:]PORT"""
+    parts = spec.split(":")
+    service = parts.pop(0) if len(parts) > 1 and not parts[0].isdigit() else None
+    if service == "" or len(parts) not in (1, 2):
+        die(f"'{spec}' nicht verstanden, erwartet: [SERVICE:][HOSTPORT:]PORT")
+    return service, port_number(parts[0]), port_number(parts[-1])
+
+
+def short(folder):
+    home = os.path.expanduser("~")
+    return "~" + folder[len(home):] if folder.startswith(home + os.sep) else folder
+
+
+def describe(entry):
+    return f"localhost:{entry['port']} -> {entry['service']}:{entry['target']}"
+
+
+def port_user(port):
+    """Wer den Port belegt, soweit bekannt."""
+    found = lookup(port)
+    if found:
+        os.close(found[0])
+        return f"offen für {short(found[1]['folder'])}"
+    r = subprocess.run(["docker", "ps", "--filter", f"publish={port}", "--format", "{{.Names}}"],
+                       capture_output=True, text=True)
+    names = r.stdout.split() if r.returncode == 0 else []
+    return f"fest gebunden vom Container {names[0]}" if names else "von einem anderen Programm belegt"
+
+
+def bind(entry):
+    """Gebundener Socket; None, wenn dieselbe Weiterleitung schon offen ist."""
+    port = entry["port"]
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        sock.bind(("127.0.0.1", port))
+        sock.listen(128)
+        return sock
+    except PermissionError:
+        die(f"Port {port} ist für normale User gesperrt, anderen Host-Port wählen: "
+            f"dvc port {min(port + 8000, 65535)}:{entry['target']}")
+    except OSError as e:
+        if e.errno != errno.EADDRINUSE:
+            raise
+    sock.close()
+    found = lookup(port)
+    if found:
+        os.close(found[0])
+        if all(found[1][k] == entry[k] for k in ("folder", "service", "target")):
+            return None
+    other = port + 10000 if port + 10000 <= 65535 else port - 10000
+    service = f"{entry['service']}:" if entry["explicit"] else ""
+    die(f"Port {port} ist {port_user(port)}. Anderen Host-Port wählen: "
+        f"dvc port {service}{other}:{entry['target']}")
+
+
+def cmd_open(folder, specs, daemon):
+    wanted = [parse_spec(s) for s in specs]
+    if len({w[1] for w in wanted}) != len(wanted):
+        die("derselbe Host-Port ist mehrfach angegeben")
+    containers = running_containers()
+    if containers is None:
+        die("docker antwortet nicht")
+    main = find_main(containers, folder)
+    if not main:
+        die(f"kein laufender Container für {folder}. Zuerst: dvc up")
+    main_service = main["service"] or "app"
+    entries = []
+    for service, port, target in wanted:
+        if service and not find_service(containers, main, service):
+            names = sorted({c["service"] for c in containers if c["project"] and c["project"] == main["project"]})
+            die(f"Service '{service}' läuft nicht. Vorhanden: {', '.join(names) or main_service}")
+        entries.append(dict(port=port, folder=folder, service=service or main_service, target=target,
+                            daemon=daemon, explicit=bool(service)))
+
+    # Erst alle Ports binden, damit bei einem Konflikt keiner offen bleibt.
+    bound = []
+    for entry in entries:
+        sock = bind(entry)
+        if sock:
+            bound.append((entry, sock))
+        else:
+            print(f"Bereits offen: {describe(entry)}")
+    if not bound:
+        return 0
+    fds = [claim(entry["port"]) for entry, _ in bound]
+    sys.stdout.flush()
+    signal.signal(signal.SIGINT, signal.SIG_IGN)  # Strg+C behandeln die Portprozesse
+    pids = []
+    for n, (entry, sock) in enumerate(bound):
+        pid = os.fork()
+        if pid == 0:
+            for k, (_, other) in enumerate(bound):
+                if k != n:
+                    other.close()
+                    os.close(fds[k])
+            serve(entry, sock)
+        pids.append(pid)
+        os.pwrite(fds[n], json.dumps(dict(entry, pid=pid)).encode(), 0)
+    for (entry, sock), fd in zip(bound, fds):
+        sock.close()
+        os.close(fd)
+        print(f"Offen: {describe(entry)}")
+    if daemon:
+        print("Läuft im Hintergrund. Anzeigen: dvc port ls   Schließen: dvc port --close "
+              + " ".join(str(entry["port"]) for entry, _ in bound))
+        return 0
+    print("Strg+C schließt.", flush=True)
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda *_: [os.kill(p, signal.SIGTERM) for p in pids if p])
+    for n, pid in enumerate(list(pids)):
+        os.waitpid(pid, 0)
+        pids[n] = 0  # PID kann ab jetzt neu vergeben sein
+    return 0
+
+
+def serve(entry, sock):
+    """Prozess eines Ports, kehrt nicht zurück."""
+    code = 1
+    try:
+        if entry["daemon"]:
+            os.setsid()
+            os.chdir("/")
+            null = os.open(os.devnull, os.O_RDWR)
+            for fd in (0, 1, 2):
+                os.dup2(null, fd)
+        sock.setblocking(False)
+        asyncio.run(Forwarder(sock, entry).run())
+        code = 0
+    except BaseException as e:
+        print(f"dvc port {entry['port']}: {e!r}", file=sys.stderr, flush=True)
+    finally:
+        os._exit(code)
+
+
+def cmd_close(folder, ports, quiet):
+    if ports:
+        ports = [port_number(p) for p in ports]
+    else:
+        ports = [e["port"] for e in open_ports() if e["folder"] == folder]
+        if not ports and not quiet:
+            print("Für dieses Projekt ist kein Port offen. Alle anzeigen: dvc port ls")
+    failed = 0
+    for port in ports:
+        found = lookup(port)
+        if not found:
+            print(f"Port {port} ist nicht über dvc port geöffnet.", file=sys.stderr)
+            failed = 1
+            continue
+        fd, entry = found
+        # Die Sperre belegt, dass der Prozess lebt und die PID seine ist.
+        os.kill(entry["pid"], signal.SIGTERM)
+        for _ in range(100):
+            if locked(fd):
+                print(f"Geschlossen: {describe(entry)}")
+                break
+            time.sleep(0.05)
+        else:
+            print(f"Port {port}: Prozess {entry['pid']} reagiert nicht.", file=sys.stderr)
+            failed = 1
+        os.close(fd)
+    return failed
+
+
+def cmd_ls():
+    entries = open_ports()
+    if not entries:
+        print("Kein Port offen.")
+        return 0
+    containers = running_containers()
+    rows = [("HOST", "ZIEL", "PROJEKT", "MODUS", "CONTAINER")]
+    for e in entries:
+        if containers is None:
+            state = "unbekannt (docker antwortet nicht)"
+        else:
+            main = find_main(containers, e["folder"])
+            state = "läuft" if main and find_service(containers, main, e["service"]) else "läuft nicht"
+        rows.append((f"localhost:{e['port']}", f"{e['service']}:{e['target']}", short(e["folder"]),
+                     "Hintergrund" if e["daemon"] else "Terminal", state))
+    widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
+    for row in rows:
+        print("  ".join(c.ljust(w) for c, w in zip(row, widths)).rstrip())
+    return 0
+
+
+def main():
+    folder, argv = sys.argv[1], sys.argv[2:]
+    parser = argparse.ArgumentParser(
+        prog="dvc port", formatter_class=argparse.RawDescriptionHelpFormatter,
+        usage="dvc port [-d] [SERVICE:][HOSTPORT:]PORT...\n"
+              "       dvc port ls\n"
+              "       dvc port --close [HOSTPORT...]",
+        description="Ports des laufenden Devcontainers auf localhost öffnen, ohne Neubau.",
+        epilog="Beispiele:\n"
+               "  dvc port 8080            localhost:8080 -> Devcontainer, bis Strg+C\n"
+               "  dvc port -d 8080 5173    im Hintergrund, auch über 'dvc re' hinweg\n"
+               "  dvc port 9090:8080       auf dem Host Port 9090\n"
+               "  dvc port postgres:5432   anderer Compose-Service\n"
+               "  dvc port --close 8080    schließen; ohne Port alle dieses Projekts")
+    parser.add_argument("-d", "--daemon", action="store_true", help="im Hintergrund laufen lassen")
+    parser.add_argument("--close", action="store_true", help="Ports schließen")
+    parser.add_argument("--quiet", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("ports", nargs="*", help=argparse.SUPPRESS)
+    args = parser.parse_intermixed_args(argv)
+    if args.close:
+        return cmd_close(folder, args.ports, args.quiet)
+    if args.ports == ["ls"]:
+        return cmd_ls()
+    if not args.ports:
+        parser.print_help()
+        return 1
+    return cmd_open(folder, args.ports, args.daemon)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

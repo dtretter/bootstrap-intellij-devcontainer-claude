@@ -18,7 +18,7 @@ Services in die Konfiguration ein — danach einmal neu bauen, fertig.
 - **dvc** — Host-Wrapper für die `devcontainer`-CLI, von `install.sh` nach `~/.local/bin/`
   kopiert; steuert in jedem Projekt den Container im aktuellen Verzeichnis (`dvc up`,
   `dvc sh`, `dvc re`, …). Muss – anders als die übrigen Skripte – *nicht* pro Projekt
-  kopiert werden.
+  kopiert werden. Für `dvc port` ruft es **dvc-port** auf, das `install.sh` daneben legt.
 
 ## Voraussetzungen
 
@@ -30,7 +30,7 @@ git clone <diese-vorlage> ~/bootstrap
 ~/bootstrap/install.sh
 ```
 
-Es kopiert `dvc` und den ACP-Wrapper nach `~/.local/bin/`, trägt `USER_UID`/`USER_GID` ins
+Es kopiert `dvc`, `dvc-port` und den ACP-Wrapper nach `~/.local/bin/`, trägt `USER_UID`/`USER_GID` ins
 Shell-Profil und den Agenten in `~/.jetbrains/acp.json` ein und installiert Claude Code und
 den ACP-Agenten für alle Container (siehe [unten](#claude-code-und-acp-agent-für-alle-container)).
 Jeder Schritt ändert nur, was noch fehlt; Probleme stehen gesammelt am Ende. Ersetzte Dateien
@@ -54,11 +54,11 @@ Host einrichten (Traefik + Wildcard-DNS, nur Linux mit Docker Engine). Projekte 
 dann zusätzlich eine zuschaltbare HTTPS-Variante — Details in
 [SETUP.md](SETUP.md#voraussetzungen).
 
-Das mitgelieferte `dvc`-Skript nach `~/.local/bin/` legen (muss in `$PATH` sein). Es kürzt die `devcontainer`-Aufrufe ab und steuert immer den Container im
+Die Skripte `dvc` und `dvc-port` nach `~/.local/bin/` legen (muss in `$PATH` sein). `dvc` kürzt die `devcontainer`-Aufrufe ab und steuert immer den Container im
 aktuellen Verzeichnis:
 
 ```bash
-install -m755 dvc ~/.local/bin/dvc
+install -m755 dvc dvc-port ~/.local/bin/
 ```
 
 | Befehl | Wirkung |
@@ -69,6 +69,7 @@ install -m755 dvc ~/.local/bin/dvc
 | `dvc stop` | Alle Container (inkl. weiterer Compose-Services) zum aktuellen Verzeichnis stoppen |
 | `dvc rm` | Alle Container stoppen und entfernen (mit Rückfrage; Volumes bleiben erhalten) |
 | `dvc tools …` | Claude Code und ACP-Agent für alle Container: `update`, `rollback`, `status` |
+| `dvc port …` | Ports des Containers auf `localhost` öffnen, siehe [unten](#ports-öffnen) |
 | `dvc help` | Hilfe anzeigen |
 
 Weitere Argumente werden an `devcontainer` durchgereicht, `--workspace-folder .` wird
@@ -112,8 +113,8 @@ Ohne `-c` gilt `DVC_CONFIG`, sonst `https`, falls vorhanden (zuschaltbare HTTPS-
    > Analysiere das Projekt wie in BOOTSTRAP.md beschrieben und passe die Devcontainer-Konfiguration an.
 
    Claude trägt Runtimes, Services, `postCreateCommand`, `forwardPorts` und Firewall-Regeln
-   in die vier Konfigurationsdateien ein und legt in der `CLAUDE.md` Hinweise zu Firewall
-   und `WebFetch` an — ohne selbst zu bauen oder zu installieren.
+   in die vier Konfigurationsdateien ein, legt in der `CLAUDE.md` Hinweise zu Firewall
+   und `WebFetch` an und beschreibt in der `README.md` die Ports — ohne selbst zu bauen oder zu installieren.
 
 6. **Neu bauen** (auf dem Host):
    ```bash
@@ -124,6 +125,30 @@ Ohne `-c` gilt `DVC_CONFIG`, sonst `https`, falls vorhanden (zuschaltbare HTTPS-
 
 Die Detailschritte, das Einbinden in ein bestehendes Projekt und die IntelliJ/ACP-Anbindung
 stehen in **[SETUP.md](SETUP.md)**.
+
+## Ports öffnen
+
+Die Devcontainer binden keine Ports fest an den Host, so können mehrere Projekte mit demselben
+Port gleichzeitig laufen. Bei Bedarf im Projektordner auf dem Host, ohne Neubau:
+
+```bash
+dvc port 8080            # localhost:8080 -> Devcontainer, bis Strg+C
+dvc port -d 8080 5173    # im Hintergrund
+dvc port 9090:8080       # auf dem Host Port 9090
+dvc port postgres:5432   # anderer Compose-Service
+dvc port ls              # alle offenen Ports, auch die anderer Projekte
+dvc port --close 8080    # schließen; ohne Port alle des aktuellen Projekts
+```
+
+- Ports im Hintergrund überstehen `dvc re`. `dvc stop` und `dvc rm` schließen sie, ein
+  Neustart des Rechners ebenfalls.
+- Erreichbar nur vom eigenen Rechner (`127.0.0.1`), nicht aus dem Netzwerk.
+- Die Firewall im Container bleibt unverändert, der Server darf dort auch nur auf `localhost`
+  lauschen. Das Image braucht `socat` (in der Vorlage enthalten).
+- Über die HTTPS-Variante ist kein offener Port nötig.
+
+Soll ein Port dauerhaft gebunden bleiben, am besten nur lokal und änderbar:
+`"127.0.0.1:${APP_PORT:-8080}:8080"`.
 
 ## Neue Abhängigkeiten nachträglich hinzufügen
 

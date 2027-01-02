@@ -28,6 +28,11 @@ Verwendung:
                        per rollback zurückgenommene Version wieder.
   dvc tools rollback   Zur vorher aktiven Version zurück
   dvc tools status     Installierte Versionen anzeigen
+  dvc port [-d] PORT   Port des laufenden Containers auf localhost öffnen, ohne Neubau.
+                       -d: im Hintergrund. Auch HOSTPORT:PORT und SERVICE:PORT.
+  dvc port ls          Alle so geöffneten Ports anzeigen, auch die anderer Projekte
+  dvc port --close [HOSTPORT]
+                       Port schließen; ohne Angabe alle des aktuellen Projekts
   dvc help             Diese Hilfe anzeigen
   dvc <cmd> [ARGS...]  Beliebiger devcontainer-Befehl, --workspace-folder . wird ergänzt
 
@@ -35,6 +40,7 @@ Beispiele:
   dvc up --log-level debug
   dvc sh -c 'mvn -v'
   dvc exec mvn test
+  dvc port -d 9090:8080
   dvc -c default re
   DVC_CONFIG=default dvc sh
 USAGE
@@ -274,6 +280,14 @@ tools_status() {
   done
 }
 
+# --- Ports -----------------------------------------------------------------------------
+port_tool="$(dirname "${BASH_SOURCE[0]}")/dvc-port"
+
+# Bei stop/rm: Ohne Container hielte die Weiterleitung den Port nur noch besetzt.
+close_ports() {
+  [ ! -x "$port_tool" ] || "$port_tool" "$(pwd)" --close --quiet || true
+}
+
 case "${1-}" in
   up|re) ensure_tools_dir ;;
 esac
@@ -288,10 +302,15 @@ case "${1-}" in
       *)        die "Verwendung: dvc tools update [--force] | rollback | status" ;;
     esac
     ;;
+  port)
+    [ -x "$port_tool" ] || die "$port_tool fehlt. Einmal install.sh in der Vorlage ausführen."
+    exec "$port_tool" "$(pwd)" "${@:2}"
+    ;;
   up)   devcontainer up --workspace-folder . ${config_args[@]+"${config_args[@]}"} "${@:2}" ;;
   sh)   devcontainer exec --workspace-folder . ${config_args[@]+"${config_args[@]}"} bash "${@:2}" ;;
   re)   devcontainer up --workspace-folder . ${config_args[@]+"${config_args[@]}"} --remove-existing-container ;;
   stop)
+    close_ports
     ids="$(project_ps -q)"
     if [ -z "$ids" ]; then
       echo "dvc: kein laufender Container für $(pwd)" >&2
@@ -321,6 +340,7 @@ case "${1-}" in
       esac
     fi
 
+    close_ports
     docker rm -f $ids
     ;;
   # Optionen direkt hinter den Unterbefehl: bei exec/run-user-commands o. ä. gehört alles

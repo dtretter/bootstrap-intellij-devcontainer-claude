@@ -40,7 +40,7 @@ if command -v devcontainer >/dev/null; then ok "devcontainer-CLI"
 else problem "devcontainer-CLI fehlt: npm install -g @devcontainers/cli"; fi
 python_ok=1
 if command -v python3 >/dev/null; then ok "python3"
-else python_ok=0; problem "python3 fehlt (für den ACP-Wrapper)"; fi
+else python_ok=0; problem "python3 fehlt (für den ACP-Wrapper und dvc port)"; fi
 
 echo "Skripte in $bin"
 # Kopien statt Symlinks: Ist die Vorlage selbst in einem Devcontainer geöffnet, könnte ein
@@ -64,6 +64,7 @@ install_script() {
 wrapper_changed=0
 if mkdir -p "$bin"; then
   install_script dvc
+  install_script dvc-port
   install_script acp-wrapper-generic.sh
 else
   problem "$bin konnte nicht angelegt werden"
